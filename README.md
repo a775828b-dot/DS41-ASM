@@ -1,64 +1,70 @@
 # DS41-ASM
 
-**DS41-ASM**（*DeepSeek-V4.1-Flash Assembly & Bare-Metal `1M` Super Single-Stream Engine*）是面向 **单卡 NVIDIA Blackwell 工作站 GPU（`SM120a`）+ 双路 Zen 4 `AVX-512` 8-NUMA 主机内存 + 双级 NVMe（Optane + PCIe 5.0 SSD）** 专器专铸的 **`c=1 · 1M` 专属汇编级混合裸硅超级单发引擎** 研发规划仓。
+**DS41-ASM**（*DeepSeek-V4.1-Flash Assembly & Bare-Metal `1M` Super Single-Stream Engine*）是面向 **单卡 NVIDIA Blackwell 工作站 GPU（`SM120a`）+ 双路 Zen 4 `AVX-512` 8-NUMA 主机内存 + 双级 NVMe（2× Optane + 4× PCIe 5.0 SSD）** 专器专铸的 **`c=1 · 1M` 专属汇编级混合裸硅超级单发引擎** 研发规划仓。
 
-> **战略聚焦（All-In `c=1` Decode & `1M` Prefill / Multi-Turn Workflow）**  
-> 本引擎彻底放弃通用多租户高并发妥协，**将整机 100% 的显存、双主存带宽（`GDDR7 + 24ch DDR5`）、`PCIe 5.0` 流式通道与 64 核 CPU 算力全部倾注于「单流 `c=1` 极限生成速度」与「`1M` 上下文冷预填 & 多轮增量流式响应」**。  
-> 当前仓库处于 **`架构规划封板态（v5 · 物理下界严密闭合 + Full-1M SAM + PCIe∥CPU 双路分流定稿版，Planning Only）`**，不预设日历工期，待测试窗口空闲后直接转入 `M0` 实测驱动推进。
+> **战略聚焦与第一铁律（All-In `c=1 · 1M` + 100% 官方智力精度无损对齐）**  
+> 1. **100% 智力与精度无损**：所有权重存储压缩（`s2b` Scale、稠密 `FP8` 指数压缩、`BF16 lm_head` `DFloat11` 指数压缩）严格满足 **`0-ULP` 逐位还原**；预填采用与官方 `YOCO=off` **100% 数学等价的金字塔尾窗**；所有草稿增强（`Full-1M SAM`、`REST` 代码库检索、会话 N-gram 偏置、`L20` 漏斗）均经 40 层目标模型精确验证（`T=0` 逐位一致，`T>0` 严格追踪草稿概率 $q_i$ 保 `TVD <= 5e-5`），**绝不接纳牺牲接受率或偏离官方分布的有损捷径**。  
+> 2. **算子级 + 系统级 + 存储级全栈榨干**：将现役仅达硬件极限 `35%–65%` 的五大核心算子推向汇编屋顶，叠加 **零代码 OS/BIOS 确定性调优（禁 `C2 800µs` 睡眠）**、**稠密/词表头无损指数压缩（省 `~1.47 GiB` 显存 = `+2` 热槽）**、**全窗 `1M SAM + REST` 双源检索**，以及 **BIOS 开启 ReBAR 后的 `4× NVMe → GPU BAR1` 真第三总线探索轨道**。  
+> 当前仓库处于 **`架构规划版（v6 · 五大算子微秒门禁 + 稠密无损压缩 + OS/BIOS & NVMe-P2P 全栈版，Planning Only）`**，待现役测试空闲后按 `M0` 实测驱动推进。
 
 ## 文档导航
 
-- **[01 · 双态物理屋顶方程、`c=1 · 1M` 三级退避显存账本与 `3.5G` 锁页暖层内存图谱](docs/01-ROOFLINE-AND-MEMORY-MAP.md)**
-- **[02 · 官方 DeepInfer `890 B/tok` FP4 KV、金字塔精确尾窗、非对齐 `Compressor` 快照与 EBD 精度规范](docs/02-DEEPINFER-FP4-KV-AND-PRECISION.md)**
-- **[03 · `SM120a` 常驻 Megakernel（`evict_first` L2 保护）、`Zen 4` 单次解包微核与 `PCIe ∥ CPU` 按 `M_e` 并行预填](docs/03-SM120-PTX-AND-ZEN4-KERNELS.md)**
-- **[04 · 超级单发设计规则（两段动态 DP 准入 / `Full-1M SAM` / `L20` 漏斗）与多轮增量流式存储](docs/04-CONDITIONAL-GRAPH-AND-STORAGE.md)**
-- **[05 · `M0` 七项必测与零成本日志挖掘、里程碑路线（`M0 → M5`）与物理可行 Fail-Closed 门禁](docs/05-ROADMAP-AND-VERIFICATION-GATES.md)**
+- **[01 · 三项式 CPU 屋顶方程、稠密无损压缩显存账本（`S=60..64`）、OS/BIOS 与 NVMe-P2P 第三总线](docs/01-ROOFLINE-AND-MEMORY-MAP.md)**
+- **[02 · 官方 `890 B/tok` FP4 KV、稠密/词表头 `0-ULP` 指数压缩、金字塔/非对齐快照与草稿无损不变量](docs/02-DEEPINFER-FP4-KV-AND-PRECISION.md)**
+- **[03 · 五大算子汇编重写规范（`SM120a` 融合大核 + `Zen 4` 零内存表解包/全 `inter` 无栅栏 + `PCIe ∥ CPU` 预填）](docs/03-SM120-PTX-AND-ZEN4-KERNELS.md)**
+- **[04 · 三源无损草稿引擎（`Full-1M SAM` + `REST` 仓库检索 + 会话 N-gram）、动态 DP 建树与流式 Agent 网关](docs/04-CONDITIONAL-GRAPH-AND-STORAGE.md)**
+- **[05 · `M0` 零代码 OS/BIOS 先行与算子剖析清单、递进路线（`M0 → M5`）及 Fail-Closed 微秒门禁](docs/05-ROADMAP-AND-VERIFICATION-GATES.md)**
 
 ---
 
-## 一、四大核心架构支点
+## 一、五大核心架构支点（架构红利 × 算子重写 × 硬件潜能全面闭合）
 
-1. **常驻 Megakernel（受控 `L2` 预取 + 高召回 `L3` 预装）与 `1M` 解码 `+9 ms` 异常退化根治**  
-   - **严守物理边界的双侧预取**：每步 `0` Launch 的 `SM120a` 常驻 Megakernel 仅在 **`gpu_wait_cpu` 真实空窗** 内将下层稠密权重预取入 `96 MB L2`，并对全部热专家流强制施加 **`L2::evict_first`** 防止冲刷稠密缓存（收益严格受 $\sum_l \min(\text{gpu\_wait\_cpu}_l, \text{Bytes}_l/B_g)$ 约束，由 `M0` 导出现役逐层遥测直接算出上限）；CPU 侧在现役 `PrestashL3`（`prestash-k=6`）基线上通过轻量学习预门控与跨步树前瞻进一步提升 `256 MiB L3` 冷命中覆盖率；
-   - **直击 `1M` 单发最确定 `+25%+` 金矿**：现役引擎 `c=1` 从 `128K`（`116.6 tok/s`）到 `1M`（`86.4 tok/s`）存在 **`~9 ms/步` 非物理退化**（理论 `1M` Indexer 打分+Top-K 仅增 `~0.8–1.3 ms`）。通过单核全融合 `FP4×FP4` 分块打分 + 片上 Top-512 + 设备连续扁平页表根除中间张量落 HBM，优先兑现 `1M` 最确定的提速。
+1. **五大低效算子汇编重写 + 零代码 OS/BIOS 除抖（兑现 `24 ms → 16.5–18.8 ms` 基准步跃迁）**  
+   直击现役算子仅达物理极限 `35%–65%` 的 `7–10 ms/步` 真实缺口（加 `1M` 下 `7–8 ms`）：
+   - **OS/BIOS 零代码先行除抖**：计算核禁用 **`C2` 深度睡眠（消除 `800 µs` 唤醒尖峰）**、`schedutil → performance`、`nohz_full` 中断隔离，配合 BIOS `APBDIS=1` / 关 `DF C-states`；
+   - **GPU 稠密段融合（`227–260 → <= 110–120 µs/层`）+ 步间设备端闭环（`3.7–4.1 → <= 1.5–1.8 ms`）**：常驻 Megakernel 消除每层十余个 `2–5 µs` 小矩阵乘的 Launch/排空开销，趁 **`166–245 µs/层` `gpu_wait_cpu` 空窗** 预取下层稠密权重入 `96 MB L2`（热专家强制 `L2::evict_first`），并将 3 层 `DFlash` + 建树 + 采样全留设备端；
+   - **`Zen 4` 零内存 LUT 道内解包微核（`L3` 5–6 专家 `161–182 → <= 90 µs`）+ 层中跨路栅栏消除（`42 → <= 15 µs/层`）**：用 1 个常量寄存器 + 单周期道内 `vpshufb / 256b-vpermb` + **`vpaddw` `BF16` 指数位直加**（或 `VNNI` 块后单次缩放）根除 Zen 4 `512-bit vpermb` 跨道裂变与 `8 KiB` 内存表端口争抢，L1 微块一次解包扫完全部 `M_e` token；并以 **全 `inter/8` 同维切分**（或按专家完成计数流水）砍掉层中跨双路 xGMI 栅栏；
+   - **`1M` 全融合流式 Indexer/Top-512（`+9 ms → <= +1.3 ms/步`）**：单核融合 `m16n8k64` 打分 + 片上 Radix Top-512 + 设备扁平页表，直接拿回 `1M` 下 `7–8 ms/步`。
 
-2. **100% 精确「金字塔尾窗」+ `PCIe ∥ CPU` 按 `M_e` 双路并行分流（冷预填与多轮增量通吃）**  
-   - 对齐官方默认 `YOCO=off` / `yoco_swa_share_hidden=False`，`L0..L19` 算满 $N$ 行，解码器 `L20..L39` 计算与 40 层全算 **100% 逐位数学等价** 的因果金字塔尾窗 $R_l = 128 + 127(39-l)$（`2,541 → 128` 行）；
-   - **按每专家 token 数 `M_e` 动态双路并行（`PCIe ∥ CPU`）**：无论是解码器金字塔尾窗还是多轮 `+256 ~ +4K` 增量预填，活跃冷专家均按 $\min(330\,\mu\text{s}_{\text{PCIe}},\; 36.6 + 12 M_e\,\mu\text{s}_{\text{CPU}})$ 排序切分——**高 `M_e` 专家走 `57.2 GB/s` PCIe 上卡、低 `M_e` 专家留 8-NUMA CPU 并行直算**，将金字塔尾窗从纯 PCIe `~2.1 s` / 纯 CPU `~0.55 s` 进一步压至 **`~0.35 – 0.45 s` `[估]`**，同时逼近多轮 `+4K` 增量的真实物理下界（`~1.5 – 1.9 s`）并配合 **工具 `stdout` 边跑边流式微块预填** 隐藏体感延迟。
+2. **稠密 `FP8` 与 `BF16 lm_head` 的 `0-ULP` 无损指数压缩（已由实测熵锚定：再省 `~1.47 GiB` 显存 = `+2` 热槽！）**  
+   FP4 专家无损熵已饱和（`3.895/4 bit`），但实测**非路由稠密 `FP8 E4M3` 的 4-bit 指数熵仅 `2.61/4 bit`（原样保留符号与尾数即可无损省 `-17.4%`）**，**`BF16 lm_head` 的 8-bit 指数熵仅 `2.58/8 bit`（`DFloat11` 式无损省 `-34%`）**：
+   - **解码带宽双赢**：非路由权重每步读取从 `6.88 GB` 降至 `~5.70 GB`（与 `L2` 空窗预取协同，让更多层完整塞入 `96 MB L2`，不重复计账），`T > 0` 读全词表头实打实再省 **`~0.37 ms/步`**；预填期每层仅解压 1 次至 `200 MiB` 临时缓冲，**零算力损耗**；
+   - **显存净省 `~1.27–1.47 GiB`**：永久常驻频次热槽免费从 **`S=62/58` 升至 `S=64/60`**！
 
-3. **敬畏 CPU 算力墙与现役基线的超级单发引擎（两段动态 DP 准入 + **`Full-1M SAM`** + `3.5G` 锁页暖层）**  
-   基于官方 `DFlash` 一阶马尔可夫因子图（1 次前向精确求任意树分支分布与 SpecInfer 无偏残差采样）与 **CPU `M_e >= 3` 进入 `~6 TFLOP/s`（`12 µs/冷路由`）算力墙** 的实测事实：
-   - **两段动态 DP 实时准入（`0.07 → 0.15`）**：不再一刀切死卡 `0.15` 而误杀窄批节点——建树 DP 按实时边际成本自动在**带宽受限段（`M=6..10`，边际 `~0.5 ms`，准入 `P_survive >= 0.07`）**与**算力受限段（越过拐点后边际 `~1.0 ms`，准入 `P_survive >= 0.15`）**平滑过渡，散文收敛于 `M* ≈ 10..14`；
-   - **`1M` 专属杀手锏 —— 全上下文 `Full-1M SAM`（仅占 `~82 MiB` 显存）**：`DFlash` 仅看最近 `128` 词，现役 `64K SAM` 漏掉 `93%+` 的百万长文历史！将设备端后缀自动机直接扩至 **全量 `1M` 上下文**，让 Coding Agent 跨几十万 token 改写/引用旧代码时实现全窗精确召回，并叠加“编辑断链重续门控嫁接 + `<0.15` 渐进截断”；
-   - **`3.50 GiB` 锁页暖专家层（`~195` 个次热专家零 `130 µs` 拷贝直推 GPU）**：消除非锁页专家临时提升的 `~130 µs` CPU 拷贝门槛（无锁页需 `M_e >= 11` 才回本），使次热专家在 **`M_e >= 4..5`** 即可零 CPU 开销异步 DMA 提升上卡，配合 `L20` 漏斗剪枝与 Zen 4 **L1 微块一次解包多路由连乘** 三路降本。
+3. **100% 精确金字塔尾窗 + `PCIe ∥ CPU` 按 `M_e` 双路分流 + `NVMe → GPU BAR1` 真第三总线轨道**  
+   - 预填计算 `L20..39` 精确因果金字塔尾窗（`2,541 → 128` 行，与 40 层全算 **100% 逐位等价**），尾窗与多轮增量均按 $\min(330\,\mu\text{s}_{\text{PCIe}},\; 25.6 + c_{\text{route}} M_e\,\mu\text{s}_{\text{CPU}})$ 执行 **`PCIe ∥ CPU` 双路并行切分**；
+   - **真第三总线硬件解锁轨道**：在 BIOS 开启 `Above-4G + Resizable BAR`（将当前 `256 MiB BAR1` 扩至 `64/128 GiB`）并验证 Genoa IOD P2P 零 DDR5 绕行后，`4× PCIe 5.0 NVMe`（`45–50 GB/s`）可**完全绕过主机内存直接灌入显存**——预填省去 `6.73 GiB` 锁页池与 `115 GB` DDR5 流量，解码背景换槽预算从 `ds = 4` 跃升至 **`ds = 32..48` 专家/步（`0` CPU 开销）**！
 
-4. **`c=1 · 1M` 三级退避显存账本与含 `c=2 Compressor` 半组状态的精确非对齐快照**  
-   100% 对齐 DeepInfer `890 B/tok` FP4 KV；显存池在现役 `67.9 GiB` 已验证包络内提供三级安全退避；多轮会话结束点额外保存 **`~2.80 MiB` 非 `128` 对齐精确快照（含残余尾页 + 43 层 SWA + `L2/8/14` `c=2 Compressor` 半组残余状态）**，实现下一轮真正 **0 历史 token 重算**。
+4. **三源无损草稿引擎（`Full-1M SAM` + `REST` 仓库/历史检索 + 会话 N-gram 软先验）与 `t03` 三项式动态建树**  
+   - 融合 **显存 `82 MiB` 全上下文 `Full-1M SAM`**（破除 `64K` 盲区）+ **主机内存 `REST` 双语料后缀索引（用户整个代码仓 + 历史轮次/重试输出）** + **在线会话 `Bigram/Trigram` 马尔可夫头对数偏置**（`T>0` 严格同步计入 $q_i$ 保持 `0` 分布偏移）；
+   - 按 `t03` 三项式真实边际成本（`0.6–0.9 ms/词`，微核重写后 `0.45–0.65 ms/词`）由 DP 实时动态放行候选枝（`0.07 → 0.09..0.13`），配合 `L20` 漏斗剪枝与 **`3.50 GiB` 锁页暖专家层（`M_e >= 4..5` 零拷贝提升）**。
+
+5. **含 `c=2 Compressor` 半组状态的非对齐精确快照 + Agent 工具提前派发与 `stdout` 流式微块预填**。
 
 ---
 
-## 二、物理终审定稿性能目标表（严格区分实测基数与 `[估]` / `[M0 待测]`）
+## 二、物理终审定稿性能目标表（100% 官方精度无损，严格区分实测与 `[估]`）
 
-### 2.1 `1M` 冷 Prefill 与多轮增量响应目标（默认 100% 精确金字塔尾窗）
+### 2.1 `1M` 冷 Prefill 与多轮增量响应目标（100% 精确金字塔尾窗）
 
-| 评测场景 | 现役 `v0.6.0` 实测 | 物理理论屋顶 / 下界 | **`DS41-ASM` 务实目标** | 物理依据与 `[M0]` 核验项 |
+| 评测场景 | 现役 `v0.6.0` 实测 | 物理理论屋顶 / 下界 | **`DS41-ASM` 定稿目标 / 门禁** | 核心兑现路径 |
 |---|---:|---:|---:|---|
-| **`64K` 冷预填** | `11,219 – 11,911` *(128行近似)* | `~16,800 tok/s` | **`13,500 – 15,500 tok/s`**<br>*(冲刺 `16K+` [待测])* | `L0..19` (`3.26s`) + 金字塔尾窗 `PCIe ∥ CPU` 按 `M_e` 并行 (`~0.35–0.45s` [估]) |
-| **`128K` 冷预填** | `11,859 – 12,015` *(128行近似)* | `~18,000 tok/s` | **`14,800 – 16,200 tok/s`** | `128K` 单块编码器 + 双路并行金字塔尾窗（`64K` 退避档 `13.8–15.2K`） |
-| **`512K` / `1M` 冷预填** | `11.4K` / `10.9K` | `~15.8K` / `~14.0K` | **`13.2–14.5K` / `12.0–13.5K`** | `m16n8k64` `FP4×FP4` 流式分块打分 + 核内融合在线 `Top-512` |
-| **`1M` 多轮追加 `+256` 词** | `TTFT ~0.7–1.0 s` [估] | `~0.45 – 0.55 s` [估] | **`TTFT <= 0.55 s`** | 非对齐快照 `0` 重算 + 低 `M_e` 走 CPU / 高 `M_e` 走 PCIe 并行 |
-| **`1M` 多轮追加 `+4K` 词** | `TTFT ~1.5 – 2.2 s`<br>*(已近均匀路由下界)* | **`~1.5 – 1.9 s`** [估]<br>*(323 冷专家×`M_e≈60`)* | **`TTFT <= 1.6 – 1.9 s`**<br>*(工具流式预填体感 `<0.5s`)* | `PCIe ∥ CPU` 按 `M_e` 最优切分 + 同域局部性 `[M0 待测]` + 工具 `stdout` 边产边算 |
+| **`64K` 冷预填** | `11,219 – 11,911` *(128行近似)* | `~16,800 tok/s` | **`13,800 – 15,800 tok/s`**<br>*(冲 `16.5K` [待测])* | `SM120a` 原生 `m16n8k32` MLA + 金字塔尾窗 `PCIe ∥ CPU` 并行 (`~0.35–0.45s` [估]) |
+| **`128K` 冷预填** | `11,859 – 12,015` *(128行近似)* | `~18,000 tok/s` | **`15,000 – 16,500 tok/s`** | `128K` 单块 (`S=60`) + 每层单次解压稠密权重 (`<8ms`) + 尾窗双路分流 |
+| **`512K` / `1M` 冷预填** | `11.4K` / `10.9K` | `~15.8K` / `~14.0K` | **`13.5–14.8K` / `12.2–13.6K`** | `m16n8k64` `FP4×FP4` 流式打分 + 片上融合 Radix `Top-512` |
+| **`1M` 多轮追加 `+256` 词** | `~0.7–1.0 s` `[估]` | `~0.42 – 0.52 s` `[估]` | **`TTFT <= 0.52 s`** | 非 `128` 对齐 `Compressor` 快照 `0` 尾重算 + `PCIe ∥ CPU` 分流 |
+| **`1M` 多轮追加 `+4K` 词** | `~1.5 – 2.2 s` *(近均匀下界)* | **`~1.45 – 1.85 s`** `[估]` | **`TTFT <= 1.55 – 1.85 s`**<br>*(工具流式预填体感 `<0.45s`)* | `PCIe ∥ CPU` 按 `M_e` 切分 + 工具参数闭合并发执行 & `stdout` 边产边算 |
 
-### 2.2 `c=1` 超级单发 Decode 目标（扣除现役已有 `64K SAM` 与 `PrestashL3` 基线，$M^*$ 由 `M0` 定档）
+### 2.2 `c=1` 超级单发 Decode 目标（扣除现役 `64K SAM` 与 `prestash-k=6` 基线，$M^*$ 由 `M0` 定档）
 
-| 单发评测场景 | 现役 `v0.6.0` 单发实测<br>*(已含 `64K SAM` + `prestash-k=6`)* | 最优宽度 $M^*$ 区间<br>*(由 `M0` 回放定档)* | 目标单步耗时 $T$ | 目标接受词数 $\tau$<br>*(tok / step)* | **`DS41-ASM` 单发目标**<br>*($\tau / T$, 相对现役净增)* |
+| 单发评测场景 | 现役 `v0.6.0` 实测基线 | 最优宽度 $M^*$ 区间 | 目标步耗 $T$ | 目标接受词数 $\tau$ | **`DS41-ASM` 目标 ($\tau / T$)** |
 |---|---:|---|---:|---:|---:|
-| **裸线性基准步 (`8K–128K`)** | `23.70 – 24.45 ms` | `M = 6` (单链) | **`17.8 – 19.8 ms`** | — | `gpu_wait_cpu` 窗 `L2` 预取 + 高准度 `L3` + `0` Launch |
-| **`c=1` 开放散文 (`zh / en`)** | `107 – 118 tok/s` ($\tau\approx 2.65$) | `M* ≈ 10..14`<br>*(动态 `0.07→0.15` + `12→6` 漏斗)* | `20.0 – 22.5 ms` | `2.80 – 3.20` | **`125 – 150 tok/s`**<br>*(稳健 **`+15% ~ +28%`**)* |
-| **`c=1` 新写代码 / 数学推理** | `130 – 158 tok/s` ($\tau\approx 3.45$) | `M* ≈ 12..18`<br>*(`16→8` 漏斗 + `3.5G` 锁页暖层)* | `21.0 – 23.8 ms` | `4.10 – 4.90` | **`185 – 225 tok/s`**<br>*(**`+32% ~ +50%`**)* |
-| **`c=1` 代码改写 / JSON / Agent** | `161 – 177 tok/s`<br>*($\tau\approx 4.25$, 已含 `64K SAM`)* | `M* ≈ 14..26`<br>*(`Full-1M SAM` + 编辑断链嫁接)* | `22.5 – 27.5 ms` | `5.00 – 7.50` [估]<br>*(由 `M0` 日志统计定档)* | **`210 – 310 tok/s`**<br>*(长段复读峰值 `350+` [待测])* |
-| **`c=1` `950K / 1M` 超长文单发** | `86.4 tok/s`<br>*(矩阵实测，异常慢 `+9ms`)* | `M* ≈ 8..16`<br>*(融合 Indexer + `Full-1M SAM`)* | `19.0 – 22.5 ms` | `2.8–3.4` *(通用)*<br>`5.0+` *(`1M` Agent [估])* | **`125 – 160 tok/s`** *(通用 **`+45%+`**)*<br>**`210+ tok/s`** *(`1M` 代码 Agent [待测])* |
-| **Agent 并行子请求 (`Fork 2–4`)** | *(不支持)* | `B = 2..4` *(仅计真实并行交付)* | `32.0 – 39.0 ms` | `10.0 – 13.5` | **`300 – 370 tok/s`** *(任务语义等价)* |
+| **裸 `M=6` 线性基准 (`8K–128K`)** | `23.70 – 24.45 ms` | `M = 6` (单链) | **`16.5 – 18.8 ms`** | — | 禁 `C2` + 五大算子重写 + 稠密/词表头无损压缩 (`S=64`) |
+| **`c=1` 开放散文 (`zh / en`)** | `107 – 118 tok/s` ($\tau\approx 2.65$) | `M* ≈ 10..15`<br>*(动态 `0.07→0.11` + `12→6` 漏斗)* | `18.8 – 21.5 ms` | `2.85 – 3.25` | **`130 – 158 tok/s`**<br>*(稳健 **`+18% ~ +34%`**)* |
+| **`c=1` 新写代码 / 数学推理** | `130 – 158 tok/s` ($\tau\approx 3.45$) | `M* ≈ 12..18`<br>*(会话 N-gram + `16→8` 漏斗)* | `19.8 – 22.8 ms` | `4.15 – 5.00` | **`190 – 235 tok/s`**<br>*(**`+35% ~ +55%`**)* |
+| **`c=1` 代码改写 / JSON / Agent** | `161 – 177 tok/s`<br>*($\tau\approx 4.25$, 含 `64K SAM`)* | `M* ≈ 14..28`<br>*(`Full-1M SAM` + `REST` 仓库索引)* | `21.5 – 26.5 ms` | `5.20 – 7.80` `[估]`<br>*(由 `M0` 双源命中定档)* | **`220 – 325 tok/s`**<br>*(跨文件/重试命中峰值 `360+` [待测])* |
+| **`c=1` `950K / 1M` 超长文单发** | `86.4 tok/s` *(异常慢 `+9ms`)* | `M* ≈ 10..16`<br>*(融合 Indexer + `Full-1M SAM`)* | `18.0 – 21.8 ms` | `2.85–3.45` *(通用)*<br>`5.2+` *(`1M` Agent [估])* | **`130 – 168 tok/s`** *(通用 **`+50%+`**)*<br>**`220+ tok/s`** *(`1M` 代码 Agent [待测])* |
+| **Agent 并行子请求 (`Fork 2–4`)** | *(不支持)* | `B = 2..4` *(仅计真实并行交付)* | `30.5 – 37.5 ms` | `10.0 – 13.5` | **`310 – 385 tok/s`** *(任务语义等价)* |
 
 ---
 
@@ -66,38 +72,37 @@
 
 ```mermaid
 flowchart TD
-    subgraph L1["Layer 1: 纯 Rust 单发网关与流式增量会话调度器 (ds41-asm-server)"]
-        R1["Tokio TCP_NODELAY 零缓冲 SSE + 工具 stdout 边产边算微块流式预填 + 有效交付 Fork 2-4"]
-        R2["直链官方 Rust Crate: deepseek-recipe-encoding & deepseek-recipe-image (对拍 Python test_encoding)"]
-        R3["1M 多轮前缀表 (248-bit 宽哨兵) + 非 128 对齐精确结束点快照 (含 c=2 Compressor 半组尾状态)"]
+    subgraph L0["Layer 0: 零代码 OS / 内核 / BIOS 确定性硬件底座"]
+        B1["计算核禁 C2 (消除 800us 唤醒尖峰) + performance 调频 + nohz_full & IRQ 隔离"]
+        B2["BIOS: APBDIS=1 + 关 DF C-states + Above-4G & Resizable BAR (解锁 64/128G BAR1)"]
     end
 
-    subgraph L2["Layer 2: C++20 裸硅控制面、三级显存池与 3.5G 锁页暖层 (libds41_asm.so)"]
-        C1["cuMemGetInfo 三级退避显存池 (S=58..62 频次热槽 + 1.11M FP4 KV + 82MB Full-1M SAM)"]
-        C2["双路分流预填引擎: L0..19 流式 DMA + 金字塔尾窗/多轮增量 PCIe || CPU 按 M_e 最优并行切分"]
-        C3["3.50 GiB 锁页暖专家池 (~195 个次热专家 0 拷贝直推 GPU, M_e>=4..5 即回本; 非锁页 M_e>=11)"]
+    subgraph L1["Layer 1: 纯 Rust 单发网关、REST 仓库索引与流式 Agent 调度器 (ds41-asm-server)"]
+        R1["官方 deepseek-recipe-encoding/image + 工具参数闭合提前派发 + stdout 流式微块预填"]
+        R2["主机 REST 双语料后缀索引 (用户代码库 + 历史输出, 256-512MB) + 会话 N-gram 软先验"]
+        R3["1M 前缀表 (248-bit 宽哨兵) + 非 128 对齐精确快照 (含 c=2 Compressor 半组残余态)"]
     end
 
-    subgraph L3["Layer 3: 算力/带宽双态感知的异构双总线计算层"]
-        G1["SM120a 常驻 Megakernel (1.20 TB/s GDDR7, 96MB L2)<br/>热专家强制 L2::evict_first + 趁 gpu_wait_cpu 空窗预取下层稠密权重<br/>Full-1M SAM 全窗召回 + 动态 DP 两段准入 (0.07->0.15) + L20 漏斗剪枝"]
-        P1["双路 EPYC 9334 8-NUMA 微核 (514 GB/s DDR5, 256 MiB L3)<br/>高于现役 prestash-k=6 的学习预门控 + L1 微块一次解包多路由连乘 + EBD [可选]"]
+    subgraph L2["Layer 2: C++20 裸硅控制面、无损压缩显存池与双通道 DMA (libds41_asm.so)"]
+        C1["三级退避显存池: 0-ULP 压缩稠密 FP8 (-17.4%) & DFloat11 lm_head (-34%) -> S=60..64 永久热槽"]
+        C2["预填引擎: L0..19 每层单次解压 (<8ms) + 金字塔尾窗/增量块 PCIe || CPU 按 M_e 最优分流"]
+        C3["3.50 GiB 锁页暖层 (M_e>=4..5 零拷贝提升) + [ReBAR 解锁后] 4xNVMe -> GPU BAR1 真第三总线直灌"]
     end
 
-    subgraph L4["Layer 4: 5.72G 内存 Scale 常驻与双 NVMe io_uring 直通层"]
+    subgraph L3["Layer 3: 五大算子汇编重写的异构双总线计算层"]
+        G1["SM120a 常驻 Megakernel (<=115us/层稠密融合, <=1.6ms 步间闭环, <=+1.3ms 1M 融合 Indexer)<br/>寄存器直解压缩指数 + 热专家 L2::evict_first + gpu_wait_cpu 空窗 L2 预取<br/>82MB Full-1M SAM + 动态 DP 建树 (0.07->0.11) + L20 漏斗 + 严格 q_i 追踪 SpecInfer"]
+        P1["双路 EPYC 9334 8-NUMA 微核 (<=15us/层固定开销, L3 5-6E <=90us, >=8 TFLOP/s)<br/>1 常量寄存器道内 vpshufb/256b-vpermb + vpaddw 指数直加 / VNNI 块后缩放 + 全 inter/8 无栅栏切分"]
+    end
+
+    subgraph L4["Layer 4: 5.72G 内存 Scale 与双 NVMe 直通存储层"]
         S1["5.72 GiB Engram Scale 常驻 THP + 2x Optane P5800X 4-Ring READ_FIXED (IOPS -50%)"]
-        S2["16 GiB DDR5 ZKV1 (~0.16s 换入 1M KV) + 4x PCIe 5.0 NVMe 100 GiB O_DIRECT 持久化池"]
+        S2["16 GiB DDR5 ZKV1 + 4x PCIe 5.0 NVMe (100G KV 池 + GDS/BAR1 冷专家 P2P 直供轨道)"]
     end
 
-    R1 --> R2 --> R3 --> C2
-    R3 --> C3
-    C1 --> C2
-    C1 --> C3
-    C2 --> G1
-    C3 --> G1
-    G1 <-->|"ld.acquire.sys / MONITORX 双向协同"| P1
-    C2 --> S1
-    C3 --> S1
-    C1 <--> S2
+    L0 --> L1 --> L2 --> L3
+    R2 -.->|"异步检索草稿候选"| G1
+    G1 <-->|"ld.acquire.sys / MONITORX"| P1
+    L2 <--> L4
 ```
 
 ---
@@ -109,29 +114,30 @@ DS41-ASM/
 ├── CMakeLists.txt                       # 编译 libds41_asm.so (CUDA sm_120a + C++20 Zen 4 AVX-512/VNNI)
 ├── Cargo.toml                           # 编译 ds41-asm-server (直链官方 deepseek-recipe crates)
 ├── tools/
-│   ├── m0_offline_telemetry_audit.py    # M0 零上卡现役挖掘: TP1 gpu_wait_cpu 上界 + SAM 编辑断链占比 + 种子路由回放
-│   ├── m0_roofline_trace_sim.py         # M0 双态模拟器: max(带宽, 算力) + PCIe||CPU M_e 切分 + 1M SAM 命中评估
+│   ├── m0_sys_bios_and_rebar_ab.sh      # M0 第0步零代码 A/B: 禁 C2 / performance / IRQ 隔离 / BAR1 P2P 压测
+│   ├── m0_nsys_perf_op_audit.py         # M0 算子剖析: nsys 逐核带宽/步间拆解 + perf stat 每32权重 uop + 稠密块指数熵
+│   ├── m0_roofline_trace_sim.py         # M0 三项式 CPU 模型 + PCIe||CPU M_e 切分 + Full-1M SAM/REST 命中模拟器
 │   ├── m0_1m_step_profiler.py           # M0 1M 专项拆解: 8K/128K/512K/1M 固定 tau 测纯步时 vs 接受率衰减
 │   └── calibrate_confidence_and_probe.py# ConfidenceHead 非最优分支 Isotonic 校准 + L20 Tuned-Lens 漏斗探针拟合
 ├── include/
-│   └── ds41_asm_abi.h                   # 极简零拷贝 C ABI (支持工具输出流式微块预填与非对齐快照)
+│   └── ds41_asm_abi.h                   # 零拷贝 C ABI (支持 REST 外部候选注入、流式微块预填与非对齐快照)
 ├── csrc/
-│   ├── vram_c1_1m_layout.cpp            # cuMemGetInfo 三级退避 (含 82MB Full-1M SAM) + 3.5G 锁页暖专家层管理
-│   ├── weights_loader.cpp               # safetensors mmap + w13(80+80)/w2(72) s2b + embed & 5.72G Scale 驻内存
-│   ├── prefill_dualbus_pyramid.cpp      # L0..19 流式 DMA + 金字塔尾窗/多轮增量 PCIe || CPU 按 M_e 并行切分执行器
-│   ├── engine_zen4.cpp                  # 8-NUMA 高准度预门控 L3 + L1 微块一次解包多路由内核 + EBD
-│   ├── stage_dma_12slab.cpp             # 12-Slab (6.73G) 连续流式 DMA + 3.5G 锁页暖层零拷贝突发提升
-│   ├── optane_engram_uring.cpp          # 内存 Scale 查表 + 双傲腾 4-Ring io_uring READ_FIXED
-│   └── tiered_kvstore_uring.cpp         # ZKV1/NVMe + 含 c=2 Compressor 半组状态的非 128 对齐精确快照引擎
+│   ├── vram_c1_1m_layout.cpp            # 三级退避显存池 (S=60..64 + Full-1M SAM) + 3.5G 锁页暖层 + cpu_dma_latency=0
+│   ├── weights_codec_0ulp.cpp           # s2b + 稠密 FP8 4-bit 指数无损编解码 (-17.4%) + BF16 DFloat11 (-34%) 0-ULP 校验
+│   ├── prefill_dualbus_pyramid.cpp      # 每层单次解压 + 金字塔尾窗/多轮增量 PCIe || CPU 按 M_e 最优双路分流
+│   ├── engine_zen4.cpp                  # 零内存 LUT 道内解包 + 全 inter/8 无层中栅栏切分 + 高准度 L3 预门控 + EBD
+│   ├── stage_dma_and_nvme_p2p.cpp       # 12-Slab / 3.5G 暖层 DMA + [ReBAR 解锁后] 4xNVMe -> GPU BAR1 P2P 直灌引擎
+│   ├── optane_engram_uring.cpp          # 5.72G 内存 Scale 查表 + 双傲腾 4-Ring io_uring READ_FIXED
+│   └── tiered_kvstore_uring.cpp         # ZKV1/NVMe + 含 c=2 Compressor 半组残余状态的非 128 对齐精确快照
 ├── kernels_sm120/
-│   ├── megakernel_decode_sm120.cu       # 常驻解码大核 (热专家 L2::evict_first + gpu_wait_cpu 空窗稠密预取)
+│   ├── megakernel_decode_sm120.cu       # 常驻融合大核 (<=115us/层稠密流水 + 寄存器直解 FP8/DFloat11 + L2 空窗预取)
 │   ├── k1_mhc_norm_mxfp8.cu             # 批不变 mHC 20 轮 Sinkhorn + RMSNorm + A7 MXFP8 量化
-│   ├── k2_fp4_mla_stream_topk.cu        # A2/A3 写核 + m16n8k64 流式融合 Top-512 + 1M 无落盘 Decode Indexer
+│   ├── k2_fp4_mla_stream_topk.cu        # SM120a 原生 m16n8k32 MLA + m16n8k64 流式融合 Top-512 + 1M 无落盘解码核
 │   ├── k3_invrope_woa_wob_post.cu       # FP64->FP32 1M InvRoPE + wo_a -> wo_b + mHC_post
-│   ├── k5_moe_m16n8k32_and_ebd.cu       # m16n8k32 分组 MoE (L2::evict_first + 直解 s2b) + EBD 精确整数核
-│   └── k6_full1m_sam_funnel_tree.cu     # 设备端 Full-1M SAM + 两段动态 DP 建树 (0.07->0.15) + L20 漏斗 + SpecInfer
-├── rust_gateway/                        # Tokio 零缓冲网关 + 工具流式微块预填 + 并行交付 Fork + 32层 ViT
-└── tests/                               # 金字塔尾窗对拍、非对齐 Compressor 快照对拍、1M 步耗门禁、EBD SHA 门禁
+│   ├── k5_moe_m16n8k32_and_ebd.cu       # m16n8k32 分组 MoE (强制 L2::evict_first + 直解 s2b) + EBD 精确整数核
+│   └── k6_tridraft_funnel_specinfer.cu  # Full-1M SAM + REST 嫁接 + 会话 N-gram 偏置 + 动态 DP + 精确 q_i SpecInfer
+├── rust_gateway/                        # 官方分词 + REST 代码仓后缀索引 + 工具提前派发/stdout 流式预填 + 32层 ViT
+└── tests/                               # 稠密/DFloat11 0-ULP 对拍、金字塔/Compressor 快照对拍、算子微秒门禁、TVD/SHA 门禁
 ```
 
 ---

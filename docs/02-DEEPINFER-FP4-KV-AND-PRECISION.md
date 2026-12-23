@@ -1,57 +1,53 @@
-# 02 · 官方 DeepInfer `890 B/tok` FP4 KV、金字塔精确尾窗、非对齐 `Compressor` 快照与 EBD 精度规范
+# 02 · 官方 `890 B/tok` FP4 KV、稠密/词表头 `0-ULP` 指数压缩、金字塔/非对齐快照与草稿无损不变量
 
-本文档定义 **`DS41-ASM`** 的三大精度基石：① 官方 DeepInfer `890 B/tok` 混合 FP4 KV 逐字节对齐；② **100% 数学精确的「解码器金字塔尾窗」与「含 `c=2 Compressor` 半组尾状态的非 `128` 对齐多轮快照」**；③ **精确整数块点积（EBD）** 与双档精度门禁。
+本文档锁死 **`DS41-ASM`“智力与精度 100% 无损对齐官方 DeepInfer”** 的四大数学与编码契约：① 官方 `890 B/tok` 混合 FP4 KV 逐字节对齐；② **稠密 `FP8` 与 `BF16 lm_head` 的 `0-ULP` 无损指数压缩规范**；③ **金字塔尾窗与含 `c=2 Compressor` 半组残余态的非对齐快照**；④ **三源检索/N-gram 草稿增强的严格无偏分布不变量**。
 
 ---
 
-## 一、官方 DeepInfer `890 B/tok` 混合 FP4 KV 规范
+## 一、官方 DeepInfer `890 B/tok` 混合 FP4 KV 与 `0-ULP` 权重无损压缩规范
 
 ### 1.1 三类 KV 格式描述符（对齐 DeepInfer `cache_common.py`）
 
 | 缓存类别 | DeepInfer 格式名 | 数据与维度 | 缩放因子（Scale） | 排布方式 | 单条字节 |
 |---|---|---|---|---|---:|
-| **主压缩 KV** (`ca_cache`) | **`V41_FP4_FORMAT`** | `512` 维 `E2M1` (`256 B`)<br>*(`bf16_elements = 0`)* | **`E4M3`** (`float8_e4m3fn`)<br>每 **`16` 通道** 1 个 (`32 B`) | `token_interleaved = True`<br>`[256 B data \| 32 B scale]` | **`288 B`** |
-| **稀疏索引器 `K`** (`ica_cache`) | **`FP4_INDEX_KV_FORMAT`** | `128` 维 `E2M1` (`64 B`) | **`UE8M0`** (`uint8` 2 的幂)<br>每 **`32` 通道** 1 个 (`4 B`) | 块内分节排布<br>`[B×64 B data \| B×4 B scale]` | **`68 B`** |
-| **局部滑窗环** (`swa_cache`) | **`V41_FORMAT`** | `512` 维 `E4M3` (`512 B`) | **`UE8M0`** (`uint8` 2 的幂)<br>每 **`32` 通道** 1 个 (`16 B`) | `token_interleaved = True`<br>`[512 B data \| 16 B scale]` | **`528 B`** |
+| **主压缩 KV** (`ca_cache`) | **`V41_FP4_FORMAT`** | `512` 维 `E2M1` (`256 B`) | **`E4M3`** 每 **`16` 通道** 1 个 (`32 B`) | `token_interleaved = True` | **`288 B`** |
+| **稀疏索引器 `K`** (`ica_cache`) | **`FP4_INDEX_KV_FORMAT`** | `128` 维 `E2M1` (`64 B`) | **`UE8M0`** 每 **`32` 通道** 1 个 (`4 B`) | 块内分节排布 | **`68 B`** |
+| **局部滑窗环** (`swa_cache`) | **`V41_FORMAT`** | `512` 维 `E4M3` (`512 B`) | **`UE8M0`** 每 **`32` 通道** 1 个 (`16 B`) | `token_interleaved = True` | **`528 B`** |
 
-- **全局分页恒等式**：仅 `L2, L8, L14`（`compress_ratio = 2`，每 `128-tok` 页各产 `64` 条）与 `L20`（`compress_ratio = 1`，产 `128` 条）共 4 个源层占全局页池（`L24/28/32/36` 无 `wk` 共享 `L20` `ica_cache`）：
-  $$\text{Bytes}_{\text{page}(128)} = (64 \times 3 + 128) \times (288 + 68) = \mathbf{113,920\text{ B}} \implies \mathbf{890\text{ B/tok}} \quad (2^{20}\text{ tok} = \mathbf{0.8691\text{ GiB}})$$
-- **宽树主 KV 读取特征**：`Top-512` 按每个候选树节点独立选取，兄弟分支的 `Top-512` 集合在 `96 MB L2` 中部分重叠；因每节点 4 源层主 KV 读取总量极小（全树合计 `<= 0.10–0.15 ms`），主 KV 读取不构成宽树瓶颈。
-
-### 1.2 `A1 / A2 / A3 / A7` 编码顺序与 `FP32-mid` 读核
-- **`A2`（`V41_FP4_FORMAT` 主 KV）**：严格对齐 `cuda/store_kv_cache.py`，先算 `sf_e4m3 = float8_e4m3fn(min(max(amax, 6.0 * 2^-9) * (1.0 / 6.0), 448.0))`，再求 `scale_inv = 1.0f / float(sf_e4m3)` 乘输入后执行 `RNE` `E2M1` 量化（`M0` 导出 TileLang JIT 实际 PTX 对拍）；
-- **`A1 / A7`（MXFP8）**：`max(amax, 1e-4f) / 448.0f` 精确 2 的幂上取整 `ue8m0_exp_scale`；**`A3`（Indexer）**：`max(amax, 6.0f * 2^-126) / 6.0f` 单次 `RNE`；
-- **`FP32-mid` Split-K 读核**、**`1M` `FP64 → FP32` RoPE 表** 与 **`w13(80+80)/w2(72)` `s2b` `0-ULP` Scale 压缩**；
-- **草稿近似术语纪律**：任何针对草稿层或快筛头的量化/剪枝近似，一律表述为 **“有损草稿近似，经目标模型拒绝采样后对最终输出无影响（仅影响接受率 $\tau$）”**。
+- **全局分页恒等式**：4 个源层（`L2, L8, L14` `c=2` + `L20` `c=1`；`L24/28/32/36` 共享 `L20` `ica_cache`）每 `128-tok` 页 `(64×3 + 128) × (288 + 68) = 113,920 B = 890 B/tok`（`1M` tok = `0.8691 GiB`）。
+- **`A1/A2/A3/A7` 精确量化与 `FP32-mid` 读核**：`A2` 严格先量化 `sf_e4m3 = float8_e4m3fn(...)` 再求 `1.0f / float(sf_e4m3)` 乘输入做 `RNE` `E2M1`（与 TileLang 导出 PTX `memcmp == 0`）；Split-K Stage-1 全程 `FP32`；`1M` RoPE 表由 `FP64 → FP32` 一次性生成。
 
 ---
 
-## 二、金字塔精确尾窗与「含 `c=2 Compressor` 半组尾状态」的双粒度多轮快照
+### 1.2 全新实测金矿：稠密 `FP8` 与 `BF16 lm_head` 的 **`0-ULP` 逐位无损指数压缩**
 
-### 2.1 100% 逐位数学等价的「解码器因果金字塔尾窗（Pyramid Tail Window）」
-官方默认 `DEEPINFER_YOCO_PREFILL_TRUNCATION_MODE = "off"` 且本模型 `yoco_swa_share_hidden = False`（仅算末尾 `128` 行属于有损近似）。要与官方 40 层全量计算 **100% 逐位数学等价**，`L0..L19` 算满 $N$ 行，解码器 `L20..L39` 只需计算精确因果依赖锥：
-$$R_l = 128 + 127 \times (39 - l) \quad (L_{20}: 2,541\text{ 行} \to L_{39}: 128\text{ 行，合计 } 26,690\text{ token}\cdot\text{层})$$
-`L20` 的 Indexer 打分与候选选择亦仅对该 `2,541` 行尾窗执行（另保留 `--prefill-tail-mode compact128` 可选快速近似档在 `M0` 量化 `ΔNLL` 备案）。
+针对实测熵数据（稠密 `FP8` 4-bit 指数熵 **`2.61 / 4 bit`**，`BF16 lm_head` 8-bit 指数熵 **`2.58 / 8 bit`**），采用**仅压缩指数域、原样保留符号位与全部尾数位**的 Warp 并行无损编码（送入 Tensor Core 的每一个 `E4M3` / `BF16` 元素与原始 `safetensors` **100% 逐位恒等，`0-ULP` 零精度变化**）：
 
-### 2.2 多轮会话精确续接的两项关键补完：非 `128` 对齐结束点与 `c=2 Compressor` 半组残余态
-真实多轮对话或 Agent 工具调用的**轮次结束位置 $L_{\text{end}}$ 几乎从不恰好落在 `128` 的整数倍上**，且 `L2, L8, L14` 三个 `compress_ratio = 2` 源层的官方 `Compressor` 在奇数位置（$L_{\text{end}} \bmod 2 == 1$）存在 **未凑满一组（2 tokens）的跨步携带残余状态**（官方源码注释：*"tail of an incomplete group, carried across decode steps"*）。为此，`DS41-ASM` 采用**双粒度精确快照机制**：
-
-1. **会话/轮次精确结束点快照（Turn-End Exact Snapshot，任意非 `128` 对齐位置 $L_{\text{end}}$，真正 `0` 历史重算！）**：
-   每轮生成停止时，随该会话一并保存一份 **`~2.85 MiB` 精确结束点快照**，包含四项完整状态：
-   - 未满 `128` 页的残余尾页 KV（`L_end mod 128` 个位置的 4 源层 `ca_cache + ica_cache`，`<= 114 KiB`）；
-   - 全部 `43` 层（`L0..L39` + `DFlash L40..42`）在 $L_{\text{end}}$ 时刻的 `128` 行 `swa_cache` `StateBlock`（**`2.77 MiB`**）；
-   - **`L2, L8, L14` 三个 `c = 2` 源层 `Compressor` 未凑满一组的半组残余缓冲（Incomplete-Group Tail Buffer，`< 32 KiB`）**；
-   - `Full-1M SAM` 自动机活动状态游标（`< 1 KiB`）。
-   **效果**：下一轮沿着 $L_{\text{end}}$ 继续追加新输入时，**连 1 个历史尾 token 都不需要重算**，与从未中断的连续状态 **100% 逐位一致**！
-2. **内部 `128` 整数倍 Radix 共享检查点快照（`128 × k` 边界，用于跨分支公共前缀回退）**：
-   - 在 `128 × k` 整数倍边界上，由于 `128` 天然是 `compress_ratio = 2` 的偶数倍，**`c = 2` `Compressor` 的半组残余状态天然为空（已完整封包）**，仅需存 `2.77 MiB` 43 层 SWA 快照；
-   - 当某分支在非结束点的公共前缀 $L_{\text{hit}} = 128k + r$（$r \in [1, 127]$）处分叉命中时，加载 `128k` 快照并将余下的 **`r <= 127` 个未对齐前缀 token 并入本轮新输入一并预填重算**（仅多算 `<= 127` 词，增量开销 `< 0.10 – 0.15 s`）。
+1. **非路由稠密 `FP8 E4M3`（`FP8-ExpCodec`，无损省 `-17.4%` ≈ `1.05 GiB`）**：
+   - 将每个 `32 × 32`（`1,024` 元素）微块拆为两部分：**定长紧致流** `[1024 × 4-bit (1b sign | 3b mantissa) = 512 B]` + **指数压缩流**（对 1,024 个 `4-bit` 指数采用基于块众数偏移的 **2-bit/3-bit 窗口 + 侧表逃逸** 或 **32-lane Warp 定长表 rANS/Huffman**，平均 `~2.65 bit/exp ≈ 340 B`，`M0` 实测块内窗口覆盖率选最简方案）；
+   - **解码期零算力惩罚**：Decode 阶段稠密 GEMV 属纯带宽受限，计算 Warp 在寄存器内用 3~4 条位操作拼回 `(sign << 7) | (exp << 3) | mantissa` 完全隐藏在 HBM 访存延迟之下；
+   - **预填期零 Tensor Core 掉速**：`64K/128K` 预填属算力受限，每层开算前先由单次极速解压核将该层 `~160 MiB` 稠密权重一次性还原至分区 E 的 `200 MiB` 临时缓冲（每层 `< 0.2 ms`，40 层合计 `< 8 ms`，占预填总时长 `< 0.2%`），随后 `mma.sync` 全速直读原生未压缩 `E4M3`！
+2. **词表头 `BF16 lm_head`（`DFloat11` 式指数熵编码，无损省 `-34.0%` ≈ `0.42 GiB`）**：
+   - 原样保留 `[1b sign | 7b mantissa]`（`1 B/元素`），对高度集中的 `8-bit` 指数（熵 `2.58 bit`）做 32-lane Warp 并行无损定长表 Huffman / ANS 编码，每元素均摊 `~10.6 bit`；在 `T > 0` 全词表采样时直接省去 `~450 MB/步` HBM 读取（**`-0.37 ms/步`**）。
+3. **主机 `8-NUMA` 专家 Scale `s2b`（`w13[80+80]/w2[72]` + `0x00/0xFF` 静态侧表）**：同样保持 `15,360` 专家 **`0-ULP`** 双向无损还原。
 
 ---
 
-## 三、精确块点积（EBD）与双档精度门禁
+## 二、金字塔精确尾窗与「含 `c=2 Compressor` 半组残余态」的双粒度快照
 
-1. **精确整数块点积（`EBD`，`[M3 实测]`）**：32 元素微块内将 `E4M3` 定点化与 `2 × E2M1` 做 `int32` 精确整数乘加（绝对值 $< 2^{27}$，GPU `IMMA s8` 3-limb ↔ CPU `AVX-512 VNNI vpdpwssd` 逐位恒等），单次 `RNE` 转 `FP32` 按固定块序累加。
-2. **双档门禁**：
-   - **`EBD` / 纯 GPU 批不变模式**：`T = 0` 下不同树宽 `M`、溢流开关及非对齐快照恢复前后的 `1,024` tok `SHA-256` **100% 逐位一致**；
-   - **标准浮点混合快速模式**：`50K+` 语料 `|ΔNLL| <= 0.003`、单步 logits 相对 L2 `< 1e-3`、Top-1 一致率 `>= 99.5%`、`copy_test` `0/28`、`1M` NIAH `100% PASS`；`T > 0` SpecInfer 树形残差采样满足 **`TVD <= 5e-5`**。
+1. **100% 逐位数学等价金字塔尾窗**：对齐官方 `YOCO=off` / `yoco_swa_share_hidden=False`，`L0..L19` 算满 $N$ 行，解码器 `L20..L39` 计算精确因果锥 $R_l = 128 + 127(39 - l)$（`2,541 → 128` 行），与 40 层全算 **100% 逐位等价**。
+2. **轮次结束点非 `128` 对齐精确快照（`~2.85 MiB`，真正 `0` 历史重算）**：
+   - 同时保存：① 未满 `128` 页的残余尾页 KV（`L_end mod 128`）；② `43` 层（`L0..39 + DFlash L40..42`）`128` 行 `swa_cache`（`2.77 MiB`）；③ **`L2, L8, L14` 三个 `c=2` 源层 `Compressor` 在奇数位置未凑满一组的半组残余缓冲（`< 32 KiB`）**；④ `Full-1M SAM` 与会话 N-gram 状态。下一轮续接实现 **0 历史 token 重算且 100% 逐位一致**（内部 `128k` 分叉检查点上 `c=2 Compressor` 天然封包为空，分叉恢复仅重算 `<= 127` 个未对齐词）。
+
+---
+
+## 三、三源草稿增强的无损分布不变量与被否决的有损采样方案
+
+1. **为什么 `Full-1M SAM`、`REST` 外部仓库检索与会话 N-gram 软先验 100% 不损智力与分布？**
+   - **`T = 0`（贪心解码）**：无论候选词来自 `DFlash`、`Full-1M SAM`、`REST` 用户代码仓还是 N-gram 偏置，只有每个位置与 40 层主模型精确 `argmax` 完全相等才会被接受，**输出 token 序列 100% 逐位恒等**；
+   - **`T > 0`（随机采样严格无偏不变量）**：
+     - 对确定性检索嫁接分支（`Full-1M SAM` / `REST`），其在给定前缀下的草稿提案分布是退化单点分布 $q_i(v) = \mathbb{1}[v = d_i]$，代入 SpecInfer 接受率 $\min(1, p_i(d_i)/1) = p_i(d_i)$ 与拒绝后残差分布 $\frac{p_i(v) - \mathbb{1}[v=d_i]p_i(d_i)}{1 - p_i(d_i)}$，**数学上严格还原目标分布 $p_i(v)$**；
+     - 对混入在线会话 N-gram 对数偏置 $\lambda \delta_{\text{ngram}}(v \mid d_{i-1})$ 的 `DFlash` 分支，**强制要求送入 SpecInfer 残差采样核的草稿概率 $q_i(v \mid d_{i-1})$ 使用与提案完全一致的含偏置 $\operatorname{softmax}(u_i + \text{markov} + \lambda \delta_{\text{ngram}})$**——由此目标模型分布 $p_i$ 零偏移（满足官方 **`TVD <= 5e-5`** 门禁）！
+2. **明确排除出主线的方案 —— Gumbel 共享噪声耦合采样**：
+   - 虽然 Gumbel 耦合可让 `T > 0` 复用 `G16` 粗筛并按种子复现，但其理论接受率下界会从无偏残差采样的 $1 - \operatorname{TV}(p,q)$ 恶化至 $\frac{1 - \operatorname{TV}}{1 + \operatorname{TV}}$（损失 `15%–20%` 接受词长 $\tau$，得不偿失），且 `DFloat11` 无损压缩 `lm_head` 已在不损失 1 毫厘接受率的前提下拿走了 `-34%` 词表头耗时。故 Gumbel 耦合**严禁进入默认主线**（仅留作独立关闭态实验开关）。
+3. **`EBD` 精确整数块点积与双档精度门禁**：`EBD` / 纯 GPU 批不变档 `1,024` tok `SHA-256` 100% 一致；标准浮点混合档 `50K+` 语料 `|ΔNLL| <= 0.003`、Top-1 一致率 `>= 99.5%`、`copy_test` `0/28`、`1M` NIAH `100% PASS`。
