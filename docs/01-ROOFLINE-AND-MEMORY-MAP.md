@@ -1,5 +1,10 @@
 # 01 · 三项式 CPU 屋顶方程、实际无损压缩显存账本（`S=59..63`）、OS/BIOS 与 NVMe-P2P 第三总线
 
+> [!IMPORTANT]
+> **`M0-3` 真机实测冻结裁决修正（施工必读，详见 [`07-M0-3-FULL-TEST-REPORT.md`](07-M0-3-FULL-TEST-REPORT.md) 与 [`08-EXECUTION-HANDOFF-AND-REVIEW-GATES.md`](08-EXECUTION-HANDOFF-AND-REVIEW-GATES.md)）**：
+> 1. **`T5 / T6` 带宽与编码器裁决**：实测 GPU 可持续读带宽 $B_g = \mathbf{1.2220\text{ TB/s}}$；`Huff16` / `DFloat11` 融进 GEMV 在线寄存器解压令 Occupancy 跌至 `40%–43%`（慢 `1.50×–2.61×`），**解码关键路径已裁定保持未压缩 `FP8` 稠密与未压缩 `BF16 lm_head`**，裸 `CUcontext` `70.50 GiB` 直接容纳 `S=61..63` 热槽。
+> 2. **`T3 / T4 / T14` 动态命中率与 CPU 模型标定**：`c=1` `W-TinyLFU (ds=4)` 真实动态命中率为 **`69.51% @ S=63`**（替代早期 `82.8%` 种子自测）；`ds41_hybrid (lanes=14)` 实测 $T_{\text{cpu},l} = 11.885 + 31.833\,U_{\text{cold}} + 6.578\,R_{\text{cold}}\;\mu\text{s}$（$R^2=0.9920$），宽树每候选词真实边际成本为 `~1.95 ms/词`（最优 $M^* = 4..8$）；OS 调优正式定案采用 **方案 `B`（112 计算核 `performance + pm_qos=2..10 µs`）**，禁用全局 `/dev/cpu_dma_latency=0`。
+
 本文档作为 **`DS41-ASM`（`v7` 规划冻结终版）** 的物理资源与耗时总账本，严格对齐 **Zen 4 `14 TFLOP/s` `BF16` 硬件峰值下限**、**实际无损编解码器压缩率（区分理论熵下界）** 以及 **每核 `pm_qos` 精准除抖规范**。
 
 ---

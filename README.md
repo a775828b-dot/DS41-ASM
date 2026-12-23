@@ -8,7 +8,9 @@
 
 ## 文档导航
 
-- **[06 · `M0`（含 `M0-3` 全量 15 项真机补测）裸硅实测报告、`0-ULP` 门禁认证与终速标定表（`UPDATED ✅`）](docs/06-M0-EMPIRICAL-RESULTS.md)**
+- **[08 · `M1 → M5` 执行 Agent 施工交接与审核门禁规范（`HANDOFF & REVIEW GATES ✅`）](docs/08-EXECUTION-HANDOFF-AND-REVIEW-GATES.md)**
+- **[07 · `M0-3` 全量 15 项（`T1–T15`）真机补测完整报告与第 `0` 节终速精确测算（`FULL REPORT ✅`）](docs/07-M0-3-FULL-TEST-REPORT.md)** · **[全量脱敏实测原始总表 JSON](bench/m0_3_empirical_results.json)**
+- **[06 · `M0`（含 `M0-3`）裸硅实测摘要、`0-ULP` 门禁认证与终速标定表（`SUMMARY ✅`）](docs/06-M0-EMPIRICAL-RESULTS.md)**
 - **[01 · 三项式 CPU 屋顶方程、显存账本（`S=61..63`）、OS/BIOS 与 NVMe-P2P 第三总线](docs/01-ROOFLINE-AND-MEMORY-MAP.md)**
 - **[02 · 官方 `890 B/tok` FP4 KV、权重 `0-ULP` 无损编码、金字塔/非对齐快照与草稿无损不变量](docs/02-DEEPINFER-FP4-KV-AND-PRECISION.md)**
 - **[03 · 五大算子汇编重写规范（`SM120a` 融合大核 + `Zen 4` `ds41_hybrid` `BF16` 微核 + `PCIe ∥ CPU` 预填）](docs/03-SM120-PTX-AND-ZEN4-KERNELS.md)**

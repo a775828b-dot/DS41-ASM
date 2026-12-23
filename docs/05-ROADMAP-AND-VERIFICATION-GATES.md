@@ -1,5 +1,9 @@
 # 05 · `M0` 零代码 OS/BIOS 先行与算子剖析清单、递进路线（`M0 → M5`）及 Fail-Closed 微秒门禁
 
+> [!IMPORTANT]
+> **`M0 + M0-3`（全量 15 项真机补测）已 100% 完成封板！**  
+> `M1 → M5` 执行 Agent 施工与审核验收请以 **[`08-EXECUTION-HANDOFF-AND-REVIEW-GATES.md`](08-EXECUTION-HANDOFF-AND-REVIEW-GATES.md)**（及 [`07-M0-3-FULL-TEST-REPORT.md`](07-M0-3-FULL-TEST-REPORT.md) 实测标定门禁）为**最高优先级执行准绳**：其中已正式剔除 `T6` 否决的 `Huff16/DFloat11` 融进 GEMV 在线解压、固化 `ds41_hybrid` 微核与 OS 方案 `B`（112 核 `pm_qos=2..10 µs`）、强制 `T13` 精确因果金字塔尾窗，并将冷预填、多轮增量（$M_e^* = 48.5$）与各域解码门禁全部校准至真机物理实测区间。
+
 本文档为 **`DS41-ASM`（`v7` 规划冻结终版）** 的唯一施工准绳：**规划至此正式冻结**，待同机现役测试收工后，严格按 **`M0-0`（零代码 OS/BIOS A/B）→ `M0-1/2`（算子级剖析与真机标定）→ `M1..M5`（单因子闯关）** 推进。
 
 ---

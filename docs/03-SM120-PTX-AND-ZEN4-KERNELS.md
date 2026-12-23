@@ -1,5 +1,11 @@
 # 03 · 五大算子汇编重写规范（`SM120a` 融合大核 + `Zen 4` 安全指数直加 `BF16` 微核/无栅栏切分 + `PCIe ∥ CPU` 预填）
 
+> [!IMPORTANT]
+> **`M0-3` 真机实测冻结裁决修正（执行 Agent 施工唯一准绳见 [`08-EXECUTION-HANDOFF-AND-REVIEW-GATES.md`](08-EXECUTION-HANDOFF-AND-REVIEW-GATES.md)）**：
+> 1. **`Op-1 / Op-2`（`T6` 裁决 + `60 MiB` 持久 L2 硬上限）**：**严禁在 GEMV 内做 `Huff16 / DFloat11` 寄存器在线解码**；保持未压缩 `FP8` 稠密与未压缩 `BF16 lm_head`（`1.02–1.222 TB/s`），利用 `gpu_wait_cpu` 空窗异步预取至 **`60.0 MiB` 持久 L2**（硬件 `persistingL2CacheMaxSize = 60 MiB`，严禁写 `80 MiB`）；`nvcc` 必须传 **`-gencode arch=compute_120a,code=sm_120a`**。
+> 2. **`Op-3 / Op-4`（`M0-2` & `T4` & `T14` 裁决）**：Zen 4 微核定型采用 **`ds41_hybrid`**（5 指令无分支 512b L1D LUT + `<=16` ZMM 零溢出单次解包复用 + 按专家原子计数 `E-outer` 本地栈累加，`8.50 TFLOP/s`，`c_route = 6.578 µs/路由`，周期数比 `ds41_zmm` 再降 `-31%`）+ 40 层注意力前 `mHC` 预门控 L3 预装（`recall@8..12 = 36.0%–48.5%`）+ OS 方案 `B`（112 计算核 `pm_qos=2..10 µs`）。
+> 3. **多轮增量跨总线平衡点校准**：实测单冷专家平衡点为 **$M_e^* = 48.46\text{ tokens}$**（`18.89 MiB` @ `56.5 GB/s` = `350.6 µs` vs CPU `31.83 + 6.58 M_e µs`）。
+
 本文档制定 **`DS41-ASM`（`v7` 规划冻结终版）** 的五大核心算子重写规范与微秒级硬门禁，全部算式严格满足 **100% 官方精度无损** 与 **硬件物理峰值可行** 两条铁律。
 
 ---
