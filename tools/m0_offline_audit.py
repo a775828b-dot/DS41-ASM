@@ -200,7 +200,7 @@ def audit_telemetry(matrix_json_path: str, log_paths: list):
                     ),
                 }
     sum_re = re.compile(
-        r"\[xflare-cpu SUMMARY\] total_calls=(\d+).*?avg_tok=([\d.]+) avg_routes=([\d.]+) avg_uniq=([\d.]+).*?"
+        r"\[[a-z0-9_-]+-cpu SUMMARY\] total_calls=(\d+).*?avg_tok=([\d.]+) avg_routes=([\d.]+) avg_uniq=([\d.]+).*?"
         r"avg_cpu=([\d.]+)us \(p50=([\d.]+) p95=([\d.]+) p99=([\d.]+).*?max=([\d.]+)us\) \| "
         r"gpu_inter_layer=([\d.]+)us gpu_inter_step=([\d.]+)us \| gpu_wait_cpu=([\d.]+)us\(cpu_early=([\d.]+)%\)"
     )
