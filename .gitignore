@@ -1,0 +1,32 @@
+# Build directories
+build/
+target/
+out/
+dist/
+*.o
+*.obj
+*.so
+*.dll
+*.dylib
+*.a
+*.lib
+*.cubin
+*.fatbin
+*.ptx.tmp
+
+# IDE & Editor
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+
+# Model weights, caches, and runtime artifacts
+*.safetensors
+*.xfw
+*.bin
+*.dat
+cores/
+pools/
+logs/
+bench/results/*.raw.json
