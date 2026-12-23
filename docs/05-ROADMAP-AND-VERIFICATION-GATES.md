@@ -1,35 +1,26 @@
-# 05 · 六阶段（`P0 → P5`）研发施工路线图与 Fail-Closed 验证门禁
+# 05 · 里程碑推进路线（`M0 → M5`）与 Fail-Closed 双档验证门禁
 
-本文档规定 **`DS41-ASM`** 从零建仓到生产封板的六阶段递进施工计划与硬性验收门禁。**任何阶段未 100% 通过本阶段精度、内存安全与零回归门禁前，严禁推进至下一阶段。**
+本文档规定 **`DS41-ASM`** 按能力闭环稳步推进的六大工程里程碑（**不预设硬性日历工期，坚持“过一关门禁、锁一关基线、再进下一关”**）。任何里程碑未 100% 通过本级精度与内存安全门禁前，绝不向下游推进。
 
 ---
 
 ## 一、五条全局工程与安全红线
 
-1. **工作区物理隔离**：全程在独立目录编译与运行测试，严禁改动同机任何现役生产推理仓库、虚拟环境或在线模型权重文件（原始 `safetensors` 与傲腾 Engram 分片一律以 `O_RDONLY` 只读挂载）。
-2. **内存与 Swap 硬约束**：严禁配置静态 `nr_hugepages`（保持 `HugePages_Total == 0`，统一使用 `2 MiB THP` 以便停机 5 秒内 100% 归还系统内存）；全进程锁页内存硬控 **`VmLck <= 22 GiB`**，压测全程 **`Swap 增量 == 0 B`**。
-3. **磁盘写入边界**：严禁向无 DRAM 缓存的系统盘写入高频日志、编译缓存或 KV 卸载文件；所有大文件顺序池与 `100 GiB` 三级 KV 池严格 `4` 盘均衡条带化。
-4. **单因子真机消融纪律**：每一项内核优化（如双总线反向溢流、错峰门控 DMA、`Markov Y-Tree`、`LMHEAD_G16`）必须独立保留运行时/编译期开关并通过配对 A/B 实测证明净正向收益；若某子项在特定并发下无净收益，立即按科学纪律默认关闭。
-5. **代码与仓库公开脱敏**：严禁在任何源码、脚本、配置文件、测试报告或 Git 提交历史中写入内网 IP、主机别名、用户名或凭据。
+1. **工作区物理隔离**：全程在独立目录研发测试，绝不修改同机任何现役推理仓库、虚拟环境或在线权重（原始 `safetensors` 与傲腾分片一律 `O_RDONLY` 只读访问）。
+2. **内存与 Swap 硬约束**：严禁设置静态 `nr_hugepages`（维持 `HugePages_Total == 0`，全部采用 `2 MiB THP` 保证停机 `< 5 s` 内存/显存全清零）；实测锁页内存硬控 **`VmLck <= 22 GiB`**，运行期 **`Swap 增量 == 0 B`**。
+3. **磁盘写入边界**：严禁向无 DRAM 缓存的系统盘写入高频日志、构建缓存或 KV 卸载池；大文件池严格跨 4 块 PCIe 5.0 NVMe 均衡条带化。
+4. **可证伪屋顶与单因子消融纪律**：所有进入主线的机制（如 `ConfidenceHead` 马尔可夫宽树宽度、高命中层反向溢流、DMA 节流、动态 SMT 阈值）必须通过独立开关做配对单因子 A/B 实测；无净正向收益的子项一律默认关闭。
+5. **公开仓库严格脱敏**：严禁在任何源码、脚本、配置、报告或 Git 历史中出现内网 IP、机器别名、用户名或密钥。
 
 ---
 
-## 二、六阶段（`P0 → P5`）施工里程碑与门禁总表
+## 二、六大递进工程里程碑（`M0 → M5`）与双档 Fail-Closed 门禁
 
-| 阶段 | 预计周期 | 核心工程交付物 | 硬性 Fail-Closed 验收门禁（不过即停） | 阶段性能里程碑 |
-|---|:---:|---|---|---|
-| **`P0`<br>官方真值锚点、VMM 页表与 `s2b` 裸加载器** | `Day 1–2` | 1. 导出官方 DeepInfer 参考中间态黄金靶（覆盖 `A2` `V41_FP4_FORMAT` `288 B`、`A3` `68 B`、`A1/A7` `528 B`、`FP64→FP32` `1M` RoPE 表）；<br>2. 实现 `vmm_allocator.cpp`（`71.35 GiB` `2 MiB` 物理页分配，`75` 热槽 ↔ `128K` 预填工作区 `< 0.8 ms` 重映射）；<br>3. 实现 `weights_loader.cpp`（`embed_tokens` 驻主机锁页 + `15,360` 专家 `80` 块 `s2b` 含 `0xFF` 侧表流式构建）与 `kv_topology_manager.cpp`（`890 B/tok` 分页池）。 | - `15,360` 专家 `s2b` CPU/GPU 双向解压 **`0-ULP` 逐位一致**；<br>- `1,702` 万个量化舍入中点与 DeepInfer **0 字节差异**；<br>- `1,000` 次 VMM 双模切换零显存泄漏、`VmLck <= 22 GiB`；<br>- 40 层全量冷加载 **`< 28 s`**。 | 冷启动提速 **`5×`**；<br>解码态零碎片映射出 **`75` 热槽/层 + `1.31M` 显存 FP4 KV** |
-| **`P1`<br>`SM120a` 融合核 + 双傲腾 `io_uring` 40 层裸前向** | `Day 3–6` | 1. 完成 `K1`（mHC+Norm+MXFP8）、`K2`（`890 B/tok` FP4 FlashMLA + `FP32-mid` Split-K + Higham `CSA2`）、`K3`（InvRoPE+`wo_a/b`+`mHC_post`）、`K5`（`SM120a` Grouped MoE）；<br>2. 完成 `optane_engram_uring.cpp`（双傲腾 `4-Ring READ_FIXED` + 16 隔离核）与静态模式 `engine_zen4.cpp`，跑通 40 层纯 C++ 前向。 | - 固定多域语料（`> 50K` tok）PPL 相对官方基线偏差 **`<= ±0.08%`**；<br>- `CSA2` 认证剪枝在 `256K – 1M` 上 `Top-512` 集合 **`0 / 512` 差异**；<br>- 原样照抄 `copy_test c=1` **`0/8` 零误差**；<br>- `1M` 上下文 NIAH **`3/3 PASS`**。 | 无投机单 token 裸前向耗时压入 **`~13.0 ms`**（纯底座 `~77 tok/s`） |
-| **`P2`<br>`1.66 TB/s` 双总线反向溢流与 `MONITORX` 信箱** | `Day 7–8` | 1. 完成 `K4` 路由核与 `mailbox_scheduler.cpp` / `engine_zen4.cpp` 的 **`MONITORX / MWAITX` `< 1.2 µs` 门铃**；<br>2. 打通逐层轻载热专家 **GPU → 8-NUMA CPU 反向溢流负载均衡**；<br>3. 接入 `W-TinyLFU + 域切换突发换槽 (4↔12)` 步间异步换槽线程。 | - `ASan + UBSan + TSan` 高并发压测 **0 告警**；<br>- 开关反向溢流 `T=0` `1,024` tok 输出 **`SHA-256` 100% 逐位一致**；<br>- 信箱 `seq_no` `2^32` 边界回绕压测 `0` 死锁 / `0` 错；<br>- 连续 `50,000` 次动态换槽 **`0` 超时**。 | `M=6` 40 层验证主干单步直降 **`-2.3 ms`**（进入 `~16.5 ms` 区间） |
-| **`P3`<br>错峰门控 DMA + `128K` 单块预填 + 二/三级 KV 池** | `Day 9–11` | 1. 在 `K5` 加入 GPU 寄存器直解 `s2b` 预填路径；<br>2. 实现 `L0..L19` `128K` 单块 Layer-Major **两阶段错峰门控 `57 GB/s` DMA** + 非末块写完 `L20` 短路跳 `L21..L39`；<br>3. 接入 `tiered_kvstore_uring.cpp`（`16 GiB` DDR5 `ZKV1` + `100 GiB` 4×NVMe `CLOCK` 卸载池）。 | - `64K / 128K / 512K / 1M` 四档真冷预填 + NIAH **100% PASS**；<br>- 全程峰值物理显存 **`<= 71.40 / 71.70 GiB`**；<br>- `10 × 256K` 轮换驱逐至 `ZKV1` / NVMe 再读回续写与未驱逐输出 **`0` 差异**。 | **`64K` 冷预填 `14.5K–16.0K`**<br>**`128K–512K` `15.2K–16.8K`**<br>**`1M` `13.8K–15.2K tok/s`** |
-| **`P4`<br>CUDA 13 条件单图闭环投机管线** | `Day 12–14` | 1. 使用 `cudaGraphConditionalHandle` 构建单图闭环：`IF_SAM`（`64K` SAM `M=9..16` 跳 DSpark）、3 层 DSpark + 因果单调停时 + `SVD+Top-128` 保翻盘头、Dinkelbach `1–2` 路 `Markov Y-Tree`、`IF_LMHEAD`（`T=0` `LMHEAD_G16` 认证 / `T>0` 全 BF16）以及 `K6b` 原地 KV 回滚 + `CommitKvProj`。 | - `T=0` 全 5 域各 `1,024` tok 与 `P2` 无投机输出 **`SHA-256` 100% 一致**；<br>- `T=0.6 / 1.0` `10,000` 次蒙特卡洛采样双样本卡方检验 **`TVD` 无显著偏差 (`p > 0.05`)**；<br>- `20,000` 步随机混合分支回滚 **0 KV 泄漏 / 0 越界**。 | **`c=1` 5 域均值 `198–222 tok/s`**<br>散文 `125–160` / JSON `335–390`<br>**`agent_bench` 中位 `350–400`**<br>**`code_c4` `460–515 tok/s`** |
-| **`P5`<br>官方 Rust 网关、32 层 ViT 视觉与全矩阵封板** | `Day 15–16` | 1. 完成 `ds41-asm-server`（直链官方 `deepseek-recipe-encoding/image`、OpenAI & Anthropic 多协议零缓冲 SSE、`<think>` / `<｜DSML｜>` 工具流、结构化 JSON/语法约束解码）；<br>2. 迁入 32 层 ViT 视觉编码与 `248-bit` 宽哨兵多模态共享前缀缓存；<br>3. 执行 `8K–1M × c=1..4` 24 格全矩阵与 70 分钟真实 Coding Agent 沙箱压测。 | - `24/24` 格长上下文并发矩阵 **100% PASS，0 OOM**；<br>- `copy_test c=1..4` `0/28`、智力+3 路工具 `9/9`、多模态插图缓存 `6/6` **全绿**；<br>- 70 分钟连续 Agent 压测 **0 报错、0 乱码、`Swap = 0 B`**，停机 `< 5 s` 显存/THP 全清零。 | **生产级 v1.0 正式封板** |
-
----
-
-## 三、全生命周期自动化回归套件规划（`tests/`）
-
-1. **`test_deepinfer_bit_parity`**：离线加载 `cache_common` / `store_kv_cache` 生成的随机与极值边界向量（含 `0`、`subnormal`、`1.75 × 2^k`、`448.0`、`6.0` 及 `1,702` 万 `E2M1/E4M3` 精确舍入中点），强制要求 GPU `K1/K2` 核逐字节 `memcmp == 0`。
-2. **`test_s2b_roundtrip_all_15360`**：遍历全模型 `40 × 384 = 15,360` 个路由专家，校验 `AVX-512` 4 指令路径与 `SM120a` 寄存器路径解压结果与原始 `UE8M0` 张量的 `SHA-256` 完全一致。
-3. **`test_vmm_mode_switch_stress`**：在后台 `io_uring` 满载并发下连续执行 `1,000` 次 `75 热槽 ↔ 128K 工作区` `cuMemMap` 页表切换，校验切换耗时 `P99 < 1.0 ms` 且物理页句柄计数恒定。
-4. **`test_spec_tvd_and_kv_rollback`**：构造刻意触发 `IF_SAM`、`Y-Tree` 侧枝胜出/落败、`LMHEAD_G16` 回退与 `128-token` 跨页边界回滚的对抗序列，校验 `StateBlock` 与全局 FP4 页池无任何一字节残留污染。
+| 里程碑 | 核心工程交付物 | Fail-Closed 验收门禁（纯 GPU 批不变档 + 混合生产档） | 里程碑能力闭环标志 |
+|:---:|---|---|---|
+| **`M0`<br>脚本化屋顶校准、TileLang 真值提取与裸加载器** | 1. 编写 `tools/roofline_and_tree_sim.py`：在真实多域路由轨迹上离线回放 `S = 50..80` 命中率曲线、`M = 1..32` 同源树唯一专家数 $U_{\text{tree}}(M)$ 与 `DFlash` 树期望接受长度 $\mathbb{E}[\tau(M)]$；<br>2. 导出 DeepInfer `SM120` TileLang JIT 生成的 `store_kv_cache / load_paged_kv_cache` CUDA/PTX 源码与黄金张量；<br>3. 完成 `vram_layout.cpp`（`cuMemGetInfo` 实测定容：`S_base=64` 永久槽 + `2.85M` FP4 KV + `128K` 工作区）、`weights_loader.cpp`（`w13[80]`/`w2[72]` `s2b`、`embed_tokens` 锁页驻主机、`5.72 GiB` Engram Scale 常驻 THP）。 | - `15,360` 专家（含 `w1/w3` 与 `w2` `72` 块）CPU/GPU 双向解压 **`0-ULP` 逐位一致**；<br>- `1,702` 万个 `E2M1/E4M3` 舍入中点与 TileLang 导出核 **`memcmp == 0`**；<br>- 实测 `/proc/self/status` `VmLck <= 22 GiB`，冷加载全量权重速度达标且零 Swap。 | 物理屋顶曲线全部由实测参数驱动；`S=64 + 2.85M KV` 零碎片定容完成 |
+| **`M1`<br>`SM120a` 批不变核心算子族与 40 层纯 C++ 裸前向** | 1. 完成批不变固定归约核 `K1`（mHC+Norm+MXFP8）、`K2`（`890 B/tok` FP4 MLA + `FP32-mid` Split-K + **`m16n8k64` `FP4×FP4` 流式分块打分融合在线 `Top-512`**）、`K3a/K3b`（InvRoPE+`wo_a` → `wo_b`+`mHC_post`）、`K5`（`m16n8k32` Grouped MoE）；<br>2. 完成 `optane_engram_uring.cpp`（内存 Scale + 双傲腾 `4-Ring READ_FIXED` 单次 4K I/O），跑通 40 层纯 C++ 前向。 | - **纯 GPU 批不变档**：同一 token 在 `M=1 / M=6 / M=28` 不同批大小下输出 logits **100% 逐位一致**；流式 `Top-512` 与全矩阵参考核 **`0 / 512` 误差**；<br>- **混合生产档**：`> 50K` tok 多域语料 **`|ΔNLL| <= 0.003`**、`copy_test c=1` `0/8`、`1M` NIAH `3/3 PASS`。 | 无 Python / 无 PyTorch 的 40 层 `1M` 上下文裸硅底座跑通 |
+| **`M2`<br>`Zen 4` 动态 `64↔112` 微核、`MONITORX` 信箱与异步换槽** | 1. 完成 `engine_zen4.cpp`（`64` 物理核 ↔ `112` SMT 动态泊车切换 + 同冷专家多分支 `ZMM` 寄存器一次读权复用 `M_e = 1..16`）；<br>2. 完成 `MONITORX / MWAITX` `< 1.2 µs` 门铃信箱、`W-TinyLFU + 域切换突发换槽 (ds=4..12)`，并做高命中层反向溢流单因子 A/B。 | - `ASan + UBSan + TSan` 并发压测 **0 告警**；<br>- 信箱 `seq_no` 边界回绕与连续 `50,000` 次动态换槽 **`0` 超时 / `0` 中断**；<br>- 混合档单步 logits 相对 L2 误差 `< 1e-3`，首词 Top-1 一致率 `>= 99.5%`。 | 线性 `M=6` 单步压入 **`20.5 – 22.2 ms`**；宽树 `M=24` 步压入 **`23.8 – 25.8 ms`** |
+| **`M3`<br>`128K` 单块 Layer-Major 流式 `Stage-DMA` 与三级 KV 池** | 1. 打通 `L0..L19`（`2048` 子块 + `L20` 源投影 + 末尾 `128` suffix）**`128K` 单块 Layer-Major 预填**：64 物理核 `vmovntdq` 并发预装 `12-Slab`（`6.73 GiB`）锁页池 + `ring2` `57.2 GB/s` 连续流式 H2D + `K5` 寄存器直解 `s2b`；<br>2. 接入 `tiered_kvstore_uring.cpp`（`16G ZKV1` + `100G` 4×NVMe `CLOCK` 池 + 末尾 `128` tok Bounded SWA Replay）及在线混跑 `Decode Protect` 分块降档。 | - `64K / 128K / 512K / 1M` 真冷预填 + NIAH **100% PASS**；<br>- 预填切回 Decode **零热槽回填停顿**（`S=64` 全程常驻）；<br>- `10 × 256K` 轮换驱逐落盘再经 Bounded SWA Replay 恢复续写，精度无损且零脏读。 | **`64K` 冷预填 `12.2–13.2K`**<br>**`128K–512K` `13.0–14.2K`**<br>**`1M` `11.8–13.0K tok/s`** |
+| **`M4`<br>超级单发宽树引擎（`c=4 → c=1` 转化）与条件单图闭环** | 1. 在 `CUgraphConditionalHandle` 单图内集成：设备端 `64K SAM`、`DFlash` 3 层前向 + **`ConfidenceHead` 零层马尔可夫最优期望树 DP（`M = 6..28` 自适应）** + **根节点/编辑叶节点双锚点 `SAM` 长链嫁接**；<br>2. 实现 `K6` `<= 28×28` 树掩码合并、按行温度 `LMHEAD_G16` 认证粗筛（与全词表共享批不变归约树）、**SpecInfer 多草稿顺序残差拒绝采样**、落选侧枝原地回滚与 `update_main_cache`。 | - **纯 GPU 批不变档**：`T=0` 下 `M=28` 超级单发宽树与 `M=1` 逐步贪婪生成 `1,024` tok **`SHA-256` 100% 逐位一致**；<br>- **`T > 0` 分布门禁**：`10,000` 样本蒙特卡洛检验满足官方界 **`TVD <= 5e-5`**（`penalty=0` 档卡方检验 `p > 0.05`）；<br>- `20,000` 步随机树分叉与跨页回滚 **0 KV 泄漏 / 0 状态污染**。 | **`c=1` 超级单发全面成型**：<br>散文 **`145–175`** / 新代码 **`225–285`** / 代码改写&Agent **`320–520+ tok/s`** |
+| **`M5`<br>纯 Rust 官方网关、`Shared-Prefix Fork-4`、ViT 视觉与封板** | 1. 完成 `ds41-asm-server`（静态直链官方 `deepseek-recipe-encoding/image`、OpenAI/Anthropic 零缓冲 SSE、`<think>` / `<｜DSML｜>` 工具流、**单请求 `Shared-Prefix Fork-4` 多工具/并行推理模式**）；<br>2. 迁入 32 层 ViT 视觉编码与 `248-bit` 宽哨兵多模态共享前缀缓存；<br>3. 跑完 `8K–1M × c=1..4` 24 格矩阵与 70 分钟真实 Coding Agent 沙箱压测。 | - Rust 分词/模板与模型目录官方 Python `encoding/test_encoding.py` **100% 逐字节一致**；<br>- `24/24` 格长上下文矩阵、`copy_test 0/28`、智力+工具 `9/9`、多模态插图缓存 `6/6` **全 PASS**；<br>- 70 分钟连续 Agent 压测 **0 OOM、0 乱码、`Swap = 0 B`**，停机 `< 5 s` 全清零。 | **生产级 v1.0 正式封板** |

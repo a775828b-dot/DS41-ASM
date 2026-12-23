@@ -1,92 +1,65 @@
-# 03 · `SM120a` CuTe/PTX 融合核、`Zen 4` 微内核、错峰 DMA 与双总线反向溢流
+# 03 · `SM120a` CuTe/PTX 内核、`Zen 4` 动态物理核/SMT 微核与流式 `Stage-DMA`
 
-本文档定义 **`DS41-ASM`** 算子层（`kernels_sm120/` 与 `csrc/engine_zen4.cpp`）的底层指令规范与跨总线协同机制。
-
----
-
-## 一、`SM120a`（Blackwell 工作站核心）ISA 约束与六大融合内核
-
-> **硬件指令集红线（`sm_120a` vs `sm_100a`）**  
-> RTX PRO 5000 / 6000 系列采用 **`sm_120a`** 架构，**不包含** 数据中心 B200（`sm_100a`）专属的 `tcgen05`、Tensor Memory (`TMEM`) 或 2-CTA Pair Cluster 指令。  
-> 全部块缩放张量计算统一编译为 `-arch=sm_120a`，直接调用原生 `mma.sync.aligned.m16n8k64.row.col.kind::mxf8f6f4.block_scale` PTX 指令、`cp.async.bulk.tensor` TMA 异步搬运以及 `cvt.rn.satfinite.e2m1x2.f32` 硬件量化指令，将单步 Decode 内核启动次数从传统框架的 `~720` 次压降至 **`~160` 次（单步净省 `~1.8 ms` 调度与 HBM 读写往返）**。
-
-### 1.1 `K1`：`k1_mhc_norm_mxfp8.cu`（四流超连接 + RMSNorm + MXFP8 一步融合）
-- **职责**：将 `mHC` 前混合、`20` 轮 Sinkhorn 双随机矩阵归一化、`RMSNorm (eps=1e-20)` 以及 `128×4` Swizzled `MXFP8 (E4M3 + UE8M0)` 量化合并为单次 HBM 读写。
-- **寄存器级流水**：
-  1. 每个 CTA 加载单 token 的 `HcState [4, 5120]` BF16 至寄存器组，在 `FP32` 补偿精度下完成 `4×4` 投影系数点积；
-  2. 在 **单个 Warp 内仅凭 `__shfl_xor_sync`** 完成 `20` 轮 Sinkhorn 行列交替归一化（`0` Shared/Global Memory 落盘）；
-  3. 原地写回更新后的 `HcState`，同时在寄存器内合成主干输入 `x [5120]`、求平方和完成 `RMSNorm`，并按每 `32` 通道执行 `A7` 精确 `1.75 × 2^8` `UE8M0` 量化，直出供 `wq_a` / `Shared` / `MoE` 消费的 `MXFP8` 张量。
-
-### 1.2 `K2`：`k2_fp4_flash_mla_csa2.cu`（`890 B/tok` 混合 FP4 MLA + Higham `CSA2` + `FP32-mid`）
-- **写路径（源层 `L2, L8, L14, L20` + SWA 环）**：
-  - 源层压缩潜向量经 Inverse-RoPE 后，同核并行写出 `288 B` `V41_FP4_FORMAT` 主 KV（遵循 `A2` 先量化 `E4M3` Scale 再乘 `FP32` 精确倒数）与 `68 B` `FP4_INDEX_KV_FORMAT` 索引器 `K`（`A3` `cvt.rn.satfinite.e2m1x2.f32`），局部窗口同步更新 `StateBlock` 中的 `528 B` `V41_FORMAT` SWA 环；
-  - 每封口一个 `64-token` 索引物理块，顺带在寄存器内归约写出 32 个索引头的块范数上界 `page_upper_norm [64 B]`。
-- **读路径（Higham 认证剪枝 + `FP32-mid` Split-K）**：
-  - 在 `L2/L8/L14`（长文预填）及 `L20`（解码候选生成，`L24/28/32/36` 在 `L20` 产出的 `2048×8 = 16,384` 候选集内重排）扫描前，先用当前 Query 与 `page_upper_norm` 计算带 Higham 浮点舍入裕度的严格上界 $U_p$；凡 $U_p < \theta_{\text{top-512}}$ 的历史块整块跳过 HBM 读取（`512K–1M` 实效剪除率 `> 95%`，数学保证 `Top-512` 集合 **`0 / 512` 误差**）；
-  - Split-K 主注意力核直接在寄存器解包 `288 B` FP4 主 KV（较 FP8 KV 减少 **`45.5%`** HBM 读带宽），Stage-1 中间部分和 `O_partial` / `LSE_partial` 全程维持 **`FP32`**，Stage-2 归约后再转 `BF16`。
-
-### 1.3 `K3`：`k3_invrope_woa_wob_post.cu`（注意力后处理与四流残差融合）
-- 读取启动期 `FP64 → FP32` 预计算的 `1M` `cos_sin_table`，在单核内串接 Inverse-RoPE → `FP8` 分组 `wo_a` Einsum（解码小批量 `M <= 48` 零反量化直算）→ `wo_b` 块缩放 GEMM → `mHC_post` 四流残差写回。
-
-### 1.4 `K4`：`k4_router_spill_shared.cu`（路由评分 + `1.66 TB/s` 双总线反向溢流分派）
-- **痛点根源**：在 `75 槽/层` 高常驻热槽下，解码步经常出现某层 `24` 个活跃专家中 `19` 个命中 GPU 热槽、仅 `5` 个落入 CPU 冷专家——此时 GPU 需算 `~315 µs`，而 8-NUMA CPU `~195 µs` 算完后空转等待 GPU **`120 µs`**（40 层累计浪费 `> 2.3 ms` 的 `480 GB/s` DDR5 带宽）。
-- **逐层 `< 3 µs` 热专家反向溢流负载均衡算法**：
-  1. 单 Warp 完成 `384` 专家 `sqrtsoftplus` + `noaux_tc` `Top-6` 选路与 `1.5×` 归一化后，位图统计命中 GPU `75` 热槽的专家集合 $\mathcal{H}$（大小 $k_{\text{hot}}$）、其中仅被 `1` 个 token 命中的**轻载热专家子集** $\mathcal{H}_1$（大小 $k_1$），以及未命中冷专家数 $k_{\text{cold}}$；
-  2. 代入离线标定的双端耗时线性模型 $T_{\text{GPU}}(k) = t_{g0} + \alpha_g k$（`~15.8 µs/E`）与 $T_{\text{CPU}}(k) = t_{c0} + \alpha_c k$（`~37.5 µs/E`）：
-     $$\Delta = \min\!\left(k_1,\; \max\!\left(0,\; \left\lfloor \frac{T_{\text{GPU}}(k_{\text{hot}}) - T_{\text{CPU}}(k_{\text{cold}}) - \tau_{\text{guard}}}{\alpha_g + \alpha_c} \right\rfloor \right)\right)$$
-  3. 当 $\Delta > 0$ 时，核内原地将 $\mathcal{H}_1$ 中前 $\Delta$ 个轻载热专家改标为 `ROUTE_CPU_SPILL`，随冷专家一并经 `st.release.sys.global` 写入 Zero-Copy 信箱交由 8-NUMA CPU 并行代算！
-  4. **零拷贝与严格确定性**：主机 8-NUMA DDR5 本就完整持有全部 `384` 专家的 `s2b` 权重，**溢流 `0` 字节权重搬运**；双端均按精确 `MXFP4 × UE8M0` 反量化并在统一 `FP32` 归约序下按固定专家槽序累加，`T=0` 输出 `SHA-256` 100% 恒等。
-
-### 1.5 `K5`：`k5_grouped_moe_s2b.cu`（GPU 寄存器直解 `s2b` 的分组专家 GEMM）
-- **解码模式**：直接消费常驻 `75` 热槽中的预展开 `MXFP4 + UE8M0` 权重，核尾融合 `SwiGLU (swiglu_limit = 10.0)` 与门控加权；
-- **预填 `Layer-Major` 模式**：主机 DMA 仅向 GPU 双缓冲 Staging 传输紧凑 `MXFP4` 权重 + **`2-bit s2b` 压缩 Scale 流（附带该层静态 `0xFF` 逃逸侧表切片，整趟 `L0..L19` 少传 `~9.5 GB` PCIe 流量）**；TMA 载入 Shared Memory 后，Warp 在执行 `mma.sync...block_scale` 前仅用 `3` 条整数位操作指令（`prmt.b32` + `shr/and` + `add`，`tag == 0xFF` 分支查侧表）在寄存器内无损还原 `UE8M0` Scale。
-
-### 1.6 `K6`：`k6_spec_ytree_g16_epilogue.cu`
-- 负责条件单图尾部的树注意力掩码 `<= 12×12` Online-Softmax 合并、`T=0` `LMHEAD_G16` 上下界认证粗筛、残差耦合接受采样、被拒分支 KV 页指针原地回滚与 `CommitKvProj` 草稿 KV 提交（详见 `04` 号文档）。
+本文档定义 **`DS41-ASM`** 算子层（`kernels_sm120/` 与 `csrc/engine_zen4.cpp`）的精确指令规格、微架构禁区护栏与 `57.2 GB/s` 连续流式 `Stage-DMA` 管线。
 
 ---
 
-## 二、双路 EPYC 9334（Zen 4）8-NUMA 汇编微内核与物理绑核拓扑
+## 一、`SM120a`（Blackwell 工作站核心）ISA 约束与核心算子族
 
-### 2.1 `112 + 16` 硬件物理核隔离图谱
-双路 EPYC 9334 在 `NPS4` 模式下暴露 `NUMA 0..7` 共 8 个节点（每节点 `8` 物理核 / `16` 逻辑核，独享 `3` 通道 DDR5 控制器）：
-- **计算线程池（每节点前 `7` 物理核 = `14` 逻辑核，整机 `8 × 14 = 112` 常驻线程）**：
-  - 固定 `pthread_setaffinity_np` 绑死本节点，**禁用动态弹性休眠/唤醒 `futex`**，消除跨步唤醒尾延迟并喂满 24 通道内存并发队列；
-  - `PrestashL3` 步长收紧至 `8 KiB` 且限定仅由每节点 **物理主核（前 7 核）** 发起 L3 预热，严禁调用软件 `_mm_prefetch` 挤占饱和的 Load-AGU；启用 `L3-Hot-First` 任务排序优先消费 `32 MiB` CCD L3 热块。
-- **I/O 与控制隔离核（每节点最后 `1` 物理核的 `2` 个 SMT 逻辑核，整机 `16` 逻辑核）**：
-  - 专职承载：① 双傲腾 `4-Ring io_uring` Engram 工作线程；② 4×NVMe / `ZKV1` 二级 KV 异步卸载线程；③ 主机 `embed_tokens` 并行查表与 `Stage-DMA` 预打包线程；④ `ds41-asm-server` Rust Tokio HTTP/SSE 协程池。**计算与 I/O 零核争用。**
+> **硬件指令集精确映射（`sm_120a`，`110 SM`，`96 MB L2`）**  
+> RTX PRO 5000 / 6000 系列属于 **`sm_120a`** 工作站核心，**不支持** 数据中心 `sm_100a` 专属的 `tcgen05`、Tensor Memory (`TMEM`) 或 2-CTA Pair Cluster 指令。块缩放矩阵乘必须按操作数位宽严格选用对应 Warp 指令形状：
+> - **`MXFP8 × MXFP4`（主干/专家/线性层，`scale_vec::1X`）**：  
+>   `mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0`（**`K = 32`**）；
+> - **`MXFP4 × MXFP4`（稀疏索引器 `Q × K` 打分，`scale_vec::2X`）**：  
+>   `mma.sync.aligned.kind::mxf4.block_scale.scale_vec::2X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue8m0`（**`K = 64`**，翻倍吞吐 `~1,032 TFLOPS` 峰值）。
 
-### 2.2 Zen 4 `AVX-512 VBMI + BF16` 核心内循环（`DECODE_M = 24`）
-1. **`s2b` 4 指令无损解压**：对 `80` 块半行，当 `tag != 0xFF` 时，通过 `vpmovzxwq` + `vpmultishiftqb` + `vpandd (0x03)` + `vpaddb (base)` 在单个 `ZMM` 寄存器内一次还原 `64` 个 `UE8M0` Scale；当 `tag == 0xFF` 时直接 `vmovdqu8` 加载本节点分片尾只读侧表（`0-ULP`）；
-2. **单源通道内 `vpermb` 解包 + `vdpbf16ps` 点积**：利用 `AVX-512 VBMI` `vpermb` 在单个 `ZMM` 内查表展开 `E2M1` nibble 并合成带 `UE8M0` 指数偏移的 `BF16` 向量，直接喂入 `vdpbf16ps` 对 `M = 1..24` 行激活寄存器组做分组累加（规避 `M >= 5` 时的 `ZMM` 寄存器溢出，采用 `M <= 4` 分块 + `L1` 栈局部累加器）；
-3. **`MONITORX / MWAITX` 零系统调用跨层门铃**：信箱使用 `64 B` Cacheline 隔离的单原子 `pack_job(seq_no, lanes, kind)` 门铃；CPU 主控线程使用 AMD 硬件 `MONITORX / MWAITX`（短超时自旋）监测 cacheline 状态变更，单层往返握手延迟 **`< 1.2 µs`**，全程 `0` 内核态上下文切换。
+### 1.1 `K1`：`k1_mhc_norm_mxfp8.cu`（四流超连接 + RMSNorm + MXFP8 批不变融合核）
+- 单 CTA 持有一行 `[4, 5120]` BF16 残差流，在寄存器内完成 `4×4` 系数点积与单 Warp `__shfl_xor_sync` `20` 轮 Sinkhorn 迭代（零全局中间落盘）；
+- 原地更新 `HcState` 后直接完成固定归约树 `RMSNorm (eps=1e-20)` 与每 `32` 通道 `A7` `1.75 × 2^8` `MXFP8` 量化，单行归约顺序严格与总行数 `M` 无关（批不变）。
+
+### 1.2 `K2`：`k2_fp4_mla_stream_topk.cu`（长上下文流式 `FP4×FP4` Indexer + `FP32-mid` MLA）
+针对 `DeepSeek-V4.1-Flash` Indexer 的真实算式 $s(q, k) = \sum_{h=1}^{32} \operatorname{ReLU}(q_h \cdot k) \cdot w_h$（其中 $k = \text{RMSNorm}(W_k c)$ 范数近似恒定，$w_h$ 含正负号；`1M` Decode 阶段扫描 4 个源层 `68 B` Indexer `K` 仅 `~172 MB` 耗时 `~0.14 ms`，无需过度剪枝），**真正的性能决胜点在于长上下文 Prefill（`128K – 1M`）避免百 GB 级分数矩阵落盘**：
+1. **`m16n8k64` `FP4×FP4` 流式分块打分 + 核内融合在线 `Top-512`（Prefill 核心设计）**：
+   - 将当前子块 Query `[S_q, 32, 128]` 量化为 `FP4 + UE8M0` 常驻寄存器/Shared Memory，沿历史 Key 序列以 `Tile_K = 1024` 流式扫过 `ica_cache`；
+   - 利用 `sm_120a` `mma.sync...kind::mxf4...m16n8k64` 高速算出 `[Tile_Q, Tile_K]` 局部 `ReLU` 加权和，**不写回 HBM**，直接在 CTA Shared Memory / Warp 寄存器内维护容量为 `512` 的 **流式 Radix / Bitonic Top-K 归并堆**（每扫完一个 `1024` Key Tile 即地淘汰低分项），将 `128K × 512K` 预填的百 GB 显存读写彻底化零！
+2. **两级层次候选（`L20 → 2048×8`）**：
+   - 解码器首源层 `L20` 一步产出 `Top-512` 精确索引及 `2048` 个块（块长 `8`，共 `16,384` 个候选位置）；后续 `L24, L28, L32, L36` `Reindex` 层仅在这 `16,384` 个候选子集上执行 `FP4×FP4` 重排，开销与上下文长度 `1M` 完全解耦。
+3. **同源宽树共享前缀读核（`FP32-mid` Split-K）**：
+   - 在 `c=1` 超级单发宽树（`M = 16..28`）下，所有树节点共享同一历史前缀；读核将 `Top-512` 历史页的 `288 B` `V41_FP4_FORMAT` 记录载入片上一次同时与 `M` 个树节点点积（片上再叠加 `M × M` 寄存器树因果掩码），Split-K Stage-1 中间部分和全程保持 **`FP32`**。
+
+### 1.3 `K3a / K3b`：`k3_invrope_woa_wob_post.cu`（两段紧邻注意力后处理核）
+- 由于 `wo_b` 依赖完整的 `8192` 维 `wo_a` 分组输出（存在跨通道全规约依赖），不强行做低占空比全网格屏障单核，而是拆为两个紧邻高占空比融合核：
+  - **`K3a`**：读取 `FP64 → FP32` `1M` `cos_sin_table`，融合 `Inverse-RoPE` + `FP8` 分组 `wo_a` Einsum + `MXFP8` 激活量化；
+  - **`K3b`**：`m16n8k32` `wo_b` GEMM + 核尾融合 `mHC_post` 四流残差写回。
+
+### 1.4 `K4`：`k4_router_dispatch.cu`（路由选路 + 高命中层可选反向溢流开关）
+- 单核完成 `384` 专家 `sqrtsoftplus` + `noaux_tc` `Top-6` 选路、热槽位图查表与 `Node-0` Zero-Copy 信箱门铃投递；
+- **关于 GPU→CPU 热专家反向溢流的客观边界**：在平均热槽命中率 `~67.5%` 下，约 `65%–70%` 的层仍以 CPU 冷专家为慢腿（此时向 CPU 溢流只会变慢）；反向溢流**仅在 `cpu_early` 显著发生的高命中热点层（约占 25%–30% 层，满足 $T_{\text{GPU}}(k_{\text{hot}}) > T_{\text{CPU}}(k_{\text{cold}}) + \tau_{\text{guard}}$）** 才具备局部削峰收益（单步实效预期 `~0.3 – 0.6 ms`），因此作为带运行时开关（`--enable-high-hit-spill`，默认由 `M2` 实机 A/B 决断开关）的受控优化项，不计入保底屋顶。
+
+### 1.5 `K5`：`k5_grouped_moe_m16n8k32_s2b.cu`（支持寄存器直解 `s2b` 的分组专家 GEMM）
+- 基于 `sm_120a` `m16n8k32` `kind::mxf8f6f4` 实现分组块缩放 GEMM，核尾融合 `SwiGLU (limit = 10.0)`；
+- **预填 `s2b` 寄存器直解**：Stage-DMA 缓冲可直接传入紧凑 `s2b` Scale 头（`w1/w3` `88 B`、`w2` `24 B` + 该 Tile 静态 `0xFF` 逃逸区），Warp 在喂给 `mma.sync` 前用 3 条位指令还原 `UE8M0`，每趟 `L0..L19` 减少约 **`5.1 GB`（`~4.3%`）** PCIe H2D 流量并省去主机端 Scale 展开写带宽。
 
 ---
 
-## 三、错峰窗口门控 PCIe 5.0 双缓冲 DMA（攻克 `300W` 功耗与显存转向墙）
+## 二、双路 EPYC 9334（Zen 4）动态 `64 ↔ 112` 微内核与多分支寄存器复用
 
-### 3.1 现有长预填的性能瓶颈诊断
-在 `300W` 单卡上，若 `57 GB/s` PCIe 5.0 H2D DMA 与满载 `Grouped MoE GEMM` 同时并发访问 GDDR7，会同时引爆两项硬件惩罚：
-1. GDDR7 控制器高强度**读写方向切换开销（Read/Write Turnaround Penalty）**；
-2. PCIe + HBM 写功耗叠满 `300W` 墙，迫使 SM120 核心频率下掉 **`12% – 18%`**。
+### 2.1 动态物理核 / SMT 切换与微架构四大禁区护栏
+吸取同平台实测微架构拐点教训，**严禁无条件死锁 112 线程**：
+1. **双态自适应线程调度**：
+   - **低复用带宽态（`routes < 16` 且单专家命中 `M_e <= 2`）**：仅激活每 NUMA 节点 **8 个物理主核（整机 `64` 物理核）**，消除同核 SMT 预取流竞争，吃满 **`514 GB/s`** 冷 DDR5 峰值带宽；
+   - **高复用算力态（超级单发宽树 `M = 16..28` / `c=4` 并发，`routes >= 16` 或 `M_e >= 3`）**：通过 `15 ms` 时间泊车窗（跨越 `~1.7 ms` DFlash 步间空隙免 `futex` 唤醒尖峰）无损唤醒每节点前 7 核的 SMT 兄弟线程至 **`112` 线程**（每节点恒留 **2 个隔离逻辑核 = 整机 16 核** 给双傲腾 `io_uring`、NVMe KVStore、`embed_tokens` 查表与 Rust 网关），掩盖 `vdpbf16ps` 5 周期指令延迟！
+2. **严格遵守 Zen 4 四大微架构红线**：
+   - 严禁调用软件 `_mm_prefetch`（挤占饱和 Load-AGU 反慢 `+35 µs/层`）；`PrestashL3` 步长固定 `8 KiB` 且仅限物理主核在 GPU 注意力闲窗预热 `prestash-k = 6` 个高概率冷专家；
+   - 严禁 `M >= 5` 时强行单轮展开撑爆 `32` 个 `ZMM` 寄存器：对命中同一冷专家的 `M_e = 1..16` 个树分支 token，采用 **`M_tile <= 4` 分块 + L1 栈局部累加器**，**权重从 DDR5 读入 `ZMM` 一次即可在寄存器内连乘全部 `M_e` 个树分支激活行（使宽树多分支命中同一冷专家的边际带宽成本趋近于 0！）**。
 
-### 3.2 `128K` Layer-Major 两阶段错峰门控状态机（Phase-Gated Staggered DMA）
-在 `L0..L19` 的 `128K` 单块 Layer-Major 预填中（每层切为 `32 × 4096` 子块执行前序算子，随后一次性执行全层 `128K` Grouped MoE）：
+---
 
-```mermaid
-gantt
-    title 单层 128K Layer-Major 预填错峰门控时序 (单层总耗时 ~248 ms -> 折合 ~16,500 tok/s)
-    dateFormat X
-    axisFormat %L ms
+## 三、`128K` Layer-Major 连续流式 `Stage-DMA` 管线（取代错误的“阶段静默”假设）
 
-    section Compute Stream (SM120)
-    L(i) 阶段 I: 32x4096 Attention + Indexer + mHC + Dense (~195W 低功耗窗) :a1, 0, 105
-    L(i) 阶段 II: 全层 128K K5 Grouped MoE GEMM (独占 300W + 100% GDDR7 带宽) :a2, 105, 248
-
-    section Copy Stream (PCIe 5.0 x16)
-    全速 57 GB/s 预拉下一层 L(i+1) ~323 个冷专家 MXFP4+s2b (~5.80 GB) :c1, 0, 102
-    DMA 完全静默 (零功耗抢占 / 零 GDDR7 写干扰) :crit, c2, 102, 248
-```
-
-- **时序完美折叠**：每层约 `323` 个冷专家在 `s2b` 压缩后仅需传输 **`~5.80 GB`**，在 `57.0 GB/s` PCIe 5.0 线速下耗时 **`~101.8 ms`**——恰好 100% 塞进本层阶段 I（`~105 ms` 低功耗 Attention/mHC/Dense 窗口）！
-- 进入阶段 II 跑重算力 `K5 Grouped MoE` 时，`copy_stream` 已静默停火，SM120 独占全部 `300W` 功耗与纯净 GDDR7 读带宽；同时对于 `> 128K` 多块分片预填，非末尾分块在写完唯一解码器源层 **`L20`（`ca_cache + ica_cache`）** 后直接短路跳过 `L21..L39` 全部计算与冷专家搬运，实现预填吞吐向 `15.2K – 16.8K tok/s` 跃升。
+- **真实并行流水机制**：
+  - 在 `128K` Layer-Major 预填中，每层 `L0..L19` 先以 `2048` 子块跑完 `Attention / Indexer / mHC / Router / Shared Expert`（将激活峰值压在 `< 1.2 GiB`），再对全层 `128K` token 一次性执行 `K5` Grouped MoE；
+  - 冷专家按 **`32` 专家/Tile（`574 MiB/Slab`）** 组织：CPU 的 **64 个物理核**在 GPU 执行期间全程以 `vmovntdq` 向 `6.73 GiB`（`12` Slabs）7-NUMA 交织锁页池持续预装后续 Tile（含跨层提前预装 `L_{i+1}` 的前 4~5 个 Tile），GPU Copy Engine 在独立非阻塞 `dma_stream` 上通过 `ring2`（`1.12 GiB`）设备双缓冲与 `compute_stream` **全程连续重叠流式传输**（实测持续线速 `57.2 GB/s`）；
+  - *(注：是否在稠密 GEMM 高功耗段对 Copy Engine 做微秒级节流，留待 `M3` 用 `nvidia-smi dmon` 实测核心频率曲线做单因子 A/B 验证，不做主观预设。)*
+- **混跑在线 Decode 的抢占保护**：
+  - 当场上仅单路冷预填时跑满 `128K` Layer-Major 块；一旦存在并发在途 Decode 会话，网关/调度器自动切回 `4096 / 8192` 细粒度块穿插（`Decode Protect`），避免单次 `8–10 s` 大块冻结其他在线流。
