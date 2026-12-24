@@ -38,6 +38,7 @@ set(DS41_CUDA_FLAGS
     --use_fast_math
     ${DS41_CUDA_GENCODE}
     --expt-relaxed-constexpr
+    -Xptxas=-v
     -Xcompiler=-O3,-fPIC,-Wall,-Wextra,-Wno-unused-function
 )
 
@@ -45,7 +46,12 @@ add_library(ds41_asm SHARED
     csrc/vram_c1_1m_layout.cpp
     csrc/optane_engram_uring.cpp
     csrc/prefill_dualbus_pyramid.cpp
+    csrc/engine_zen4.cpp
+    kernels_sm120/k1_mhc_norm_mxfp8.cu
     kernels_sm120/k2_fp4_mla_stream_topk.cu
+    kernels_sm120/k3_invrope_woa_wob_post.cu
+    kernels_sm120/k5_moe_m16n8k32_and_ebd.cu
+    kernels_sm120/megakernel_decode_sm120.cu
 )
 
 target_include_directories(ds41_asm PUBLIC
@@ -87,3 +93,40 @@ target_compile_options(test_m1_pyramid_prefill PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:${DS41_CUDA_FLAGS}>
 )
 target_link_libraries(test_m1_pyramid_prefill PRIVATE ds41_asm)
+
+# ---- M2 Op-1/Op-2/Op-3/Op-4 Verification & Benchmark Binaries ----
+add_executable(test_m2_zen4_engine tests/test_m2_zen4_engine.cpp)
+target_compile_options(test_m2_zen4_engine PRIVATE ${DS41_CXX_FLAGS})
+target_link_libraries(test_m2_zen4_engine PRIVATE ds41_asm)
+
+add_executable(test_m2_sm120_megakernel tests/test_m2_sm120_megakernel.cu)
+target_compile_options(test_m2_sm120_megakernel PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:${DS41_CUDA_FLAGS}>
+)
+target_link_libraries(test_m2_sm120_megakernel PRIVATE ds41_asm)
+
+option(DS41_BUILD_ASAN_TESTS "Build ASan/UBSan CPU verification target" ON)
+if(DS41_BUILD_ASAN_TESTS)
+    add_executable(test_m2_zen4_asan
+        csrc/engine_zen4.cpp
+        csrc/vram_c1_1m_layout.cpp
+        tests/test_m2_zen4_engine.cpp
+    )
+    target_include_directories(test_m2_zen4_asan PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CUDAToolkit_INCLUDE_DIRS}
+    )
+    target_compile_options(test_m2_zen4_asan PRIVATE
+        ${DS41_CXX_FLAGS}
+        -fsanitize=address,undefined
+        -fno-sanitize-recover=all
+    )
+    target_link_options(test_m2_zen4_asan PRIVATE -fsanitize=address,undefined)
+    target_link_libraries(test_m2_zen4_asan PRIVATE
+        CUDA::cuda_driver
+        CUDA::cudart
+        ${NUMA_LIB}
+        Threads::Threads
+        dl
+    )
+endif()

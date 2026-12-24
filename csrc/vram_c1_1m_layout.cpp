@@ -301,7 +301,25 @@ ds41_status_t ds41_vram_pool_set_persisting_l2(
     uint64_t want_bytes,
     uint64_t* out_actual_bytes
 ) {
-    if (!pool) return DS41_ERR_INVALID_ARG;
+    if (!pool) {
+        // Standalone active-CUcontext clamp mode (for bare CUcontext servers such as Helios)
+        CUdevice dev = 0;
+        if (cuCtxGetDevice(&dev) != CUDA_SUCCESS) return DS41_ERR_CUDA;
+        int hw_max_i = 0;
+        if (cuDeviceGetAttribute(&hw_max_i, CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE, dev) != CUDA_SUCCESS || hw_max_i <= 0) {
+            return DS41_ERR_UNSUPPORTED;
+        }
+        const uint64_t clamped = std::min<uint64_t>(want_bytes, static_cast<uint64_t>(hw_max_i));
+        if (cuCtxSetLimit(CU_LIMIT_PERSISTING_L2_CACHE_SIZE, static_cast<size_t>(clamped)) != CUDA_SUCCESS) {
+            return DS41_ERR_CUDA;
+        }
+        size_t verify_val = 0;
+        if (cuCtxGetLimit(&verify_val, CU_LIMIT_PERSISTING_L2_CACHE_SIZE) != CUDA_SUCCESS) {
+            return DS41_ERR_CUDA;
+        }
+        if (out_actual_bytes) *out_actual_bytes = static_cast<uint64_t>(verify_val);
+        return DS41_OK;
+    }
     const uint64_t hw_max = pool->info.persisting_l2_max_bytes;
     const uint64_t clamped = std::min<uint64_t>(want_bytes, hw_max);
     if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, static_cast<size_t>(clamped)) != cudaSuccess) {

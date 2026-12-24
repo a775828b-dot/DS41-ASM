@@ -389,6 +389,440 @@ ds41_status_t ds41_stage12_get_stats(
 
 void ds41_stage12_dma_destroy(ds41_stage12_dma_t* dma);
 
+// ============================================================================
+// 5. M2 Op-3/Op-4: Dual-Socket 8-NUMA Zen 4 ds41_hybrid Barrier-Free Engine
+// ============================================================================
+#define DS41_ZEN4_NUM_NODES       8
+#define DS41_ZEN4_DEFAULT_LANES   14  /* 112 compute threads; leaves 16 I/O CPUs for OS Scheme B */
+#define DS41_ZEN4_MAX_LANES       16
+#define DS41_ZEN4_MAX_GROUP_M     64
+#define DS41_ZEN4_MAX_GROUPS      256
+
+typedef enum ds41_gated_act_e {
+    DS41_ACT_SWIGLU = 0,
+    DS41_ACT_CLAMPED_SWIGLU = 1,  /* DeepSeek-V4.1-Flash: limit=10.0 */
+    DS41_ACT_SITU = 2
+} ds41_gated_act_t;
+
+typedef struct ds41_zen4_group_s {
+    uint16_t expert_id;           /* local layer expert id [0..383] or global id in external mode */
+    uint8_t  m;                   /* tokens routed to this expert [1..DS41_ZEN4_MAX_GROUP_M] */
+    uint8_t  is_l3_hot;           /* 1 if prestashed into L3 */
+    uint16_t row_base;            /* offset into mid_bf16[row_base .. row_base + m) */
+    uint16_t _pad;
+    uint8_t  tokens[DS41_ZEN4_MAX_GROUP_M];
+    float    weights[DS41_ZEN4_MAX_GROUP_M];
+} ds41_zen4_group_t;
+
+typedef struct ds41_zen4_stats_s {
+    int32_t  num_nodes;
+    int32_t  active_lanes;
+    int32_t  layers_resident;
+    uint64_t total_calls;
+    uint64_t total_routes;
+    uint64_t total_prestash_calls;
+    uint64_t total_prestash_aborts;
+    double   last_call_us;
+    double   avg_us_per_route;
+} ds41_zen4_stats_t;
+
+typedef struct ds41_zen4_engine_s ds41_zen4_engine_t;
+
+/* Exhaustive 4,096-pair (256 UE8M0 scales x 16 E2M1 nibbles) 0-ULP gate. Returns 0 on PASS. */
+int32_t ds41_zen4_verify_4096_0ulp(void);
+
+/* Create persistent 8-NUMA Zen 4 ds41_hybrid engine over O_RDONLY XFW2-s2b shards.
+ * Set manifest_path=NULL for external-shard / synthetic-test mode. */
+ds41_status_t ds41_zen4_engine_create(
+    const char* s2b_manifest_json_path,
+    int32_t lanes_per_node,       /* default 14 (112 compute threads, OS Scheme B safe) */
+    int32_t preload_layer_count,  /* 0=on-demand, 40=all layers into NUMA THP RAM */
+    ds41_zen4_engine_t** out_eng
+);
+
+ds41_status_t ds41_zen4_ensure_layer_resident(
+    ds41_zen4_engine_t* eng,
+    int32_t layer_id
+);
+
+/* Execute one MoE layer across all 8 NUMA nodes using ds41_hybrid barrier-free
+ * per-expert atomic pipelining (Down(e) || Gate/Up(e+1)) + E-outer local stack Down.
+ * - out_f32: [num_tokens, hidden] float32 (may be NULL if out_bf16 != NULL and single-pass)
+ * - out_bf16: optional [num_tokens, hidden] uint16 BF16 packed directly from L1D stack. */
+ds41_status_t ds41_zen4_forward_layer(
+    ds41_zen4_engine_t* eng,
+    int32_t layer_id,
+    const uint16_t* x_bf16,
+    int32_t num_tokens,
+    const ds41_zen4_group_t* groups,
+    int32_t num_groups,
+    float* out_f32,
+    uint16_t* out_bf16
+);
+
+/* Scalar FP32 bit-exact reference for single-layer XFW2-s2b MoE (for 0-ULP auditing). */
+ds41_status_t ds41_zen4_forward_layer_ref(
+    ds41_zen4_engine_t* eng,
+    int32_t layer_id,
+    const uint16_t* x_bf16,
+    int32_t num_tokens,
+    const ds41_zen4_group_t* groups,
+    int32_t num_groups,
+    float* out_f32,
+    uint16_t* out_bf16
+);
+
+/* Toggle barrier-free per-expert pipelining (1=default ON, 0=full-barrier A/B control). */
+void ds41_zen4_set_barrier_free(ds41_zen4_engine_t* eng, int32_t enable);
+
+/* Pre-attention mHC pre-gate interruptible L3 prestash across all 8 NUMA nodes. */
+ds41_status_t ds41_zen4_prestash_l3(
+    ds41_zen4_engine_t* eng,
+    int32_t layer_id,
+    const uint16_t* expert_ids,
+    int32_t num_experts
+);
+
+void ds41_zen4_abort_prestash(ds41_zen4_engine_t* eng);
+
+ds41_status_t ds41_zen4_get_stats(
+    const ds41_zen4_engine_t* eng,
+    ds41_zen4_stats_t* out_stats
+);
+
+void ds41_zen4_engine_destroy(ds41_zen4_engine_t* eng);
+
+/* Zero-copy external-shard worker FFI so an external 8-NUMA thread pool executes
+ * the EXACT same csrc/engine_zen4.cpp ds41_hybrid barrier-free microkernel. */
+typedef struct ds41_zen4_ext_worker_ctx_s {
+    const uint8_t* gu_base_ptrs[DS41_ZEN4_MAX_GROUPS];
+    const uint8_t* dn_base_ptrs[DS41_ZEN4_MAX_GROUPS];
+    const uint8_t* esc_static;
+    uint64_t       esc_static_len;
+    const uint8_t* esc_dyn;
+    uint64_t       esc_dyn_len;
+    const uint16_t* x_bf16;
+    uint16_t*      mid_bf16;
+    float*         out_f32;
+    uint16_t*      out_bf16;
+    const ds41_zen4_group_t* groups;
+    uint32_t       num_groups;
+    uint32_t       num_tokens;
+    uint32_t       hidden;
+    uint32_t       inter;
+    uint32_t       inter_col_off;
+    uint32_t       inter_per_node;
+    uint32_t       hidden_col_off;
+    uint32_t       hidden_per_node;
+    uint32_t       act_kind;
+    float          act_limit;
+    float          act_up_cap;
+    uint32_t       scale_2b;
+    uint32_t       num_nodes;
+    uint32_t       skip_inactive_zero;
+    uint64_t       active_tok_mask[4];
+} ds41_zen4_ext_worker_ctx_t;
+
+/* Shared cross-NUMA per-expert pipeline counters for external-pool barrier-free FFI. */
+typedef struct ds41_zen4_pipeline_sync_s ds41_zen4_pipeline_sync_t;
+
+ds41_zen4_pipeline_sync_t* ds41_zen4_pipeline_sync_create(void);
+void ds41_zen4_pipeline_sync_reset(ds41_zen4_pipeline_sync_t* sync, uint32_t num_groups, uint64_t seq);
+void ds41_zen4_pipeline_sync_destroy(ds41_zen4_pipeline_sync_t* sync);
+
+void ds41_zen4_worker_moe_s2b(
+    const ds41_zen4_ext_worker_ctx_t* ctx,
+    ds41_zen4_pipeline_sync_t* sync,
+    uint64_t seq,
+    uint32_t node,
+    uint32_t lane,
+    uint32_t lanes_per_node,
+    uint32_t gu_q0,
+    uint32_t gu_q1,
+    uint32_t dn_r0,
+    uint32_t dn_r1
+);
+
+// ============================================================================
+// 6. M2 Op-1/Op-2: SM120a Persistent L2 Fused Kernels & Decode Megakernel
+// ============================================================================
+
+/* K1: Fused 4-stream mHC combine + RMSNorm (eps=1e-20) + MXFP8 quantize + pre-gate probe */
+ds41_status_t ds41_k1_mhc_norm_mxfp8_pregate(
+    const uint16_t* d_streams_bf16,   /* [M, 4, 5120] BF16 4-stream mHC state */
+    const float*    d_hc_fn,          /* [24, 20480] F32 (or precomputed weights [M, 4]) */
+    const float*    d_hc_base,        /* [24] F32 */
+    const float*    d_hc_scale,       /* [3] F32 */
+    const uint16_t* d_norm_w_bf16,    /* [5120] BF16 RMSNorm weight */
+    const uint16_t* d_pregate_w_bf16, /* optional [384, 5120] BF16 router weight for pre-gate */
+    const float*    d_pregate_bias,   /* optional [384] F32 router bias */
+    uint8_t*        d_out_fp8,        /* [M, 5120] E4M3 quantized normalized input */
+    uint8_t*        d_out_sf,         /* [M, 160]  UE8M0 block-32 scales */
+    uint16_t*       d_out_bf16,       /* optional [M, 5120] BF16 normalized input */
+    uint16_t*       d_pregate_eids,   /* optional [16] top pre-gate expert IDs for L3 prestash */
+    int32_t         M,
+    int32_t         hidden,
+    int32_t         pregate_topk,
+    void*           cuda_stream
+);
+
+/* K1: Uncompressed FP8 E4M3 + UE8M0 GEMV/GEMM (wqa_wkva [1856, 5120], wq_b [32768, 1280], etc.)
+ * Exploits 60.0 MiB persisting L2 carveout when weights are prefetched during gpu_wait_cpu. */
+ds41_status_t ds41_k1_fp8_dense_gemm(
+    const uint8_t*  d_x_fp8,          /* [M, K] E4M3 */
+    const uint8_t*  d_x_sf,           /* [M, K/32] UE8M0 */
+    const uint8_t*  d_w_fp8,          /* [N, K] E4M3 row-major */
+    const uint8_t*  d_w_sf,           /* [N/32, K/32] or [N, K/32] UE8M0 */
+    int32_t         sf_row_block,     /* 32 for 32x32 checkpoint scales, 1 for 1x32 per-row */
+    uint16_t*       d_out_bf16,       /* [M, N] BF16 */
+    int32_t         M,
+    int32_t         N,
+    int32_t         K,
+    int32_t         use_persist_l2,
+    void*           cuda_stream
+);
+
+/* K3: Fused Shared Expert w13 -> Clamped SwiGLU (limit=10.0) -> MXFP8 -> shared_w2
+ * Replaces low-bandwidth shared_w2_mxfp8 (~464 GB/s) with >1.05 TB/s fused SM120a kernel. */
+ds41_status_t ds41_k3_fused_shared_expert(
+    const uint8_t*  d_x_fp8,          /* [M, 5120] E4M3 */
+    const uint8_t*  d_x_sf,           /* [M, 160]  UE8M0 */
+    const uint8_t*  d_w13_fp8,        /* [4608, 5120] E4M3 (w1=[0..2304), w3=[2304..4608)) */
+    const uint8_t*  d_w13_sf,         /* [144, 160] UE8M0 (32x32) or [4608, 160] (1x32) */
+    const uint8_t*  d_w2_fp8,         /* [5120, 2304] E4M3 */
+    const uint8_t*  d_w2_sf,          /* [160, 72] UE8M0 (32x32) or [5120, 72] (1x32) */
+    int32_t         sf_row_block,
+    uint8_t*        d_mid_fp8,        /* [M, 2304] workspace */
+    uint8_t*        d_mid_sf,         /* [M, 72]   workspace */
+    uint16_t*       d_out_bf16,       /* [M, 5120] BF16 shared expert output */
+    int32_t         M,
+    float           swiglu_limit,     /* 10.0 */
+    int32_t         accumulate_into_out,
+    void*           cuda_stream
+);
+
+/* K3: CUDA-Graph-safe BF16-input Fused Shared Expert (quantizes BF16 -> MXFP8 + w13 + SwiGLU + w2,
+ * L2::evict_first, caller-owned 256 KiB scratch d_ws_u8, zero cudaMalloc, M=1..16). */
+ds41_status_t ds41_k3_fused_shared_expert_bf16(
+    const uint16_t* d_x_bf16,         /* [M, 5120] BF16 */
+    const uint8_t*  d_w13_fp8,        /* [4608, 5120] E4M3 */
+    const uint8_t*  d_w13_sf,         /* [144, 160] (32x32) or [4608, 160] (1x32) UE8M0 */
+    const uint8_t*  d_w2_fp8,         /* [5120, 2304] E4M3 */
+    const uint8_t*  d_w2_sf,          /* [160, 72] (32x32) or [5120, 72] (1x32) UE8M0 */
+    int32_t         sf_row_block,
+    uint8_t*        d_ws_u8,          /* >= 262144 B persistent workspace */
+    uint16_t*       d_out_bf16,       /* [M, 5120] BF16 */
+    int32_t         M,
+    float           swiglu_limit,
+    int32_t         accumulate_into_out,
+    void*           cuda_stream
+);
+
+/* K3: Fast SM120a Router Gate (BF16 [384, 5120]) + sqrtsoftplus + bias + Top-6 selection */
+ds41_status_t ds41_k3_router_top6(
+    const uint16_t* d_x_bf16,         /* [M, 5120] BF16 */
+    const uint16_t* d_gate_w_bf16,    /* [384, 5120] BF16 */
+    const float*    d_gate_bias_f32,  /* [384] F32 */
+    int32_t*        d_topk_ids,       /* [M, 6] int32 */
+    float*          d_topk_weights,   /* [M, 6] float32 (scaled by routed_scaling_factor=1.5) */
+    int32_t         M,
+    float           routed_scaling_factor,
+    void*           cuda_stream
+);
+
+/* K3: CUDA-Graph-safe Router Gate + Top-6 with optional device valid-token count (M=1..16). */
+ds41_status_t ds41_k3_router_top6_v2(
+    const uint16_t* d_x_bf16,
+    const uint16_t* d_gate_w_bf16,
+    const float*    d_gate_bias_f32,
+    const int32_t*  d_num_valid_tokens, /* optional [1] int32 */
+    float*          d_logits_ws,        /* [M, 384] caller-owned scratch */
+    float*          d_selected_logits,  /* optional [M, 6] F32 */
+    int32_t*        d_topk_ids,         /* [M, 6] int32 */
+    float*          d_topk_weights,     /* [M, 6] float32 */
+    int32_t         M,
+    float           routed_scaling_factor,
+    void*           cuda_stream
+);
+
+/* K3: Async 60.0 MiB Persisting L2 Prefetch of next layer's uncompressed FP8 dense weights
+ * (wqa_wkva + wq_b) launched on low-priority stream / inside gpu_wait_cpu idle window. */
+ds41_status_t ds41_k3_configure_persist_l2_window(
+    void*           cuda_stream,
+    const void*     base_ptr,
+    uint64_t        num_bytes,
+    float           hit_ratio
+);
+
+ds41_status_t ds41_k3_l2_prefetch_next_layer(
+    const void*     d_wqa_wkva,
+    uint64_t        wqa_wkva_bytes,
+    const void*     d_wqb,
+    uint64_t        wqb_bytes,
+    uint32_t*       d_sink_u32,
+    void*           cuda_stream
+);
+
+/* Cooperative zero-overhead decode combine + optional fused shared_out add +
+ * 109-SM GPU-L2-synchronized cpu_done-aborting L2 prefetch of Layer l+1 (wqa_wkva + wq_b + wo_a).
+ * - Block 0 performs the exact bit-identical CPU mailbox spin-wait, immediately publishes
+ *   d_seq_state[2] = expected in GPU L2 (ZERO PCIe polling from Blocks 1..109!), and fuses
+ *   out += cpu_out (+ shared_out).
+ * - Blocks 1..109 prefetch Layer l+1 wqa_wkva -> wq_b -> wo_a (<= 82.25 MiB <= 96 MiB L2)
+ *   using 32-byte-sector ld.global.ca.v4.u32 while GPU-L2 d_seq_state[2] < expected,
+ *   aborting within ~2.8 us when CPU finishes. */
+ds41_status_t ds41_k3_combine_l2_prefetch_sm120(
+    uint64_t*       mb_done_seq,
+    uint32_t*       mb_done_status,
+    uint32_t*       mb_abort_flag,
+    uint64_t*       mb_gpu_wait_ns,
+    uint32_t*       mb_combine_calls,
+    uint32_t*       mb_cpu_early_calls,
+    const uint32_t* mb_door_flags,
+    const uint64_t* mb_active_tok_mask,
+    const uint16_t* mb_cpu_out_bf16,
+    uint64_t*       d_seq_state,       /* [1]=expected_seq, [2]=gpu_done_seq (L2 flag) */
+    uint16_t*       d_out_bf16,        /* [T, H] in/out */
+    const uint16_t* d_shared_out_bf16, /* optional [T, H] BF16 fused add (may be NULL) */
+    const void*     d_next_wqa_wkva,   /* optional Layer l+1 wqa_wkva (may be NULL) */
+    uint64_t        next_wqa_bytes,
+    const void*     d_next_wqb,        /* optional Layer l+1 wq_b (may be NULL) */
+    uint64_t        next_wqb_bytes,
+    const void*     d_next_woa,        /* optional Layer l+1 wo_a (may be NULL) */
+    uint64_t        next_woa_bytes,
+    uint32_t*       d_l2_sink_u32,
+    int32_t         T,
+    int32_t         H,
+    uint64_t        timeout_ns,
+    void*           cuda_stream
+);
+
+/* Pre-attention mHC Pre-Gate Cold-Expert Predictor (Op-4, ~4 us on SM120a):
+ * Runs right after Layer l attention mHC norm (~140 us BEFORE hybrid_moe_dispatch),
+ * computes exact sqrtsoftplus(x @ router_w^T) + router_bias (skipping hot_slot_map[e] >= 0),
+ * selects top-8 cold expert IDs, and publishes them with coalesced PCIe stores into
+ * mailbox AbortLine._pad[0..7] so the idle 8-NUMA Zen 4 CPU workers immediately prestash
+ * those exact experts into L3 during Attention+WO. */
+ds41_status_t ds41_k3_mhc_pregate_hint_sm120(
+    const uint16_t* d_x_pre_bf16,      /* [T, 5120] pre-attention mHC normalized input */
+    const uint16_t* d_router_w_bf16,   /* [384, 5120] BF16 router weight */
+    const float*    d_router_bias_f32, /* [384] optional FP32 correction bias (may be NULL) */
+    const int32_t*  d_hot_slot_map,    /* [384] >=0 means GPU-hot (skip), <0 means CPU-cold */
+    float*          d_scores_f32,      /* [384] device scratch */
+    uint32_t*       d_pregate_seq_u32, /* [1] monotonic device counter */
+    uint32_t*       mb_abort_pad_u32,  /* [8] Mapped-Host AbortLine._pad[0..7] */
+    int32_t         layer_id,
+    int32_t         T,
+    void*           cuda_stream
+);
+
+/* Lightweight SM120a 32-byte-sector L2 prefetch for a single weight buffer (e.g. 40 MiB wo_b)
+ * launched with bounded CTA count (e.g. 28/110 SMs) on a side stream during sparse MLA decode. */
+ds41_status_t ds41_k3_l2_prefetch_buffer_sm120(
+    const void*     d_buf,
+    uint64_t        num_bytes,
+    int32_t         num_ctas,
+    uint32_t*       d_l2_sink_u32,
+    void*           cuda_stream
+);
+
+/* K5: SM120a MXFP4 Hot-Slot Grouped MoE with mandatory ld.global.L2::evict_first
+ * streaming cache hints (prevents hot-slot experts from thrashing the 60 MiB persisting L2!)
+ * + Deterministic EBD (Exact Bit-Deterministic) FP32 ordered route accumulation. */
+ds41_status_t ds41_k5_hot_moe_mxfp4_evict_first(
+    const uint16_t* d_x_bf16,         /* [M, 5120] BF16 */
+    const uint8_t*  d_hot_w13_fp4,    /* [S_hot, 4608, 2560] packed E2M1 */
+    const uint8_t*  d_hot_w13_sf,     /* [S_hot, 4608, 160]  UE8M0 */
+    const uint8_t*  d_hot_w2_fp4,     /* [S_hot, 5120, 1152] packed E2M1 */
+    const uint8_t*  d_hot_w2_sf,      /* [S_hot, 5120, 72]   UE8M0 */
+    const int32_t*  d_hot_slot_ids,   /* [M, 6] hot slot index in [0..S_hot-1], or -1 for CPU miss */
+    const float*    d_route_weights,  /* [M, 6] float32 */
+    uint16_t*       d_mid_bf16,       /* [M * 6, 2304] workspace */
+    float*          d_ebd_f32,        /* [M, 5120] deterministic FP32 accum buffer */
+    uint16_t*       d_out_bf16,       /* [M, 5120] BF16 output */
+    int32_t         M,
+    int32_t         S_hot,
+    float           swiglu_limit,
+    int32_t         use_evict_first,  /* 1=mandatory L2::evict_first, 0=A/B control */
+    void*           cuda_stream
+);
+
+/* Megakernel Op-1 (40L Dense + Router + L2 Prefetch) & Op-2 (3L DSpark + BF16 lm_head + Verify) */
+typedef struct ds41_m2_layer_dense_ptrs_s {
+    const uint16_t* attn_norm_bf16;
+    const uint8_t*  wqa_wkva_fp8;
+    const uint8_t*  wqa_wkva_sf;
+    const uint8_t*  wqb_fp8;
+    const uint8_t*  wqb_sf;
+    const uint8_t*  woa_fp8;
+    const uint8_t*  woa_sf;
+    const uint8_t*  wob_fp8;
+    const uint8_t*  wob_sf;
+    const uint16_t* ffn_norm_bf16;
+    const uint8_t*  shared_w13_fp8;
+    const uint8_t*  shared_w13_sf;
+    const uint8_t*  shared_w2_fp8;
+    const uint8_t*  shared_w2_sf;
+    const uint16_t* gate_w_bf16;
+    const float*    gate_bias_f32;
+    const float*    hc_attn_fn;
+    const float*    hc_attn_base;
+    const float*    hc_attn_scale;
+    const float*    hc_ffn_fn;
+    const float*    hc_ffn_base;
+    const float*    hc_ffn_scale;
+    int32_t         sf_row_block;
+} ds41_m2_layer_dense_ptrs_t;
+
+typedef struct ds41_m2_op2_ptrs_s {
+    const uint16_t* final_norm_bf16;  /* [5120] BF16 */
+    const uint16_t* lm_head_bf16;     /* [129280, 5120] uncompressed BF16 (T6 ruling!) */
+    int32_t         vocab_size;       /* 129280 */
+    int32_t         num_draft_layers; /* 3 (DSpark MTP 0..2) */
+    ds41_m2_layer_dense_ptrs_t draft_layers[3];
+    const uint8_t*  draft_main_proj_fp8[3]; /* [5120, 15360] or [5120, 5120] */
+    const uint8_t*  draft_main_proj_sf[3];
+} ds41_m2_op2_ptrs_t;
+
+typedef struct ds41_m2_megakernel_ws_s ds41_m2_megakernel_ws_t;
+
+ds41_status_t ds41_m2_megakernel_ws_create(
+    int32_t max_m,
+    int32_t enable_persist_l2,
+    ds41_m2_megakernel_ws_t** out_ws
+);
+
+void ds41_m2_megakernel_ws_destroy(ds41_m2_megakernel_ws_t* ws);
+
+/* Execute 40-layer Op-1 dense + router pipeline with 60.0 MiB persisting L2 prefetch. */
+ds41_status_t ds41_m2_run_op1_40l_dense(
+    ds41_m2_megakernel_ws_t* ws,
+    const ds41_m2_layer_dense_ptrs_t layers[DS41_NUM_LAYERS],
+    const uint16_t* d_in_streams_bf16, /* [M, 4, 5120] */
+    uint16_t*       d_out_hidden_bf16, /* [M, 5120] */
+    int32_t*        d_last_topk_ids,   /* [M, 6] */
+    float*          d_last_topk_w,     /* [M, 6] */
+    int32_t         M,
+    int32_t         enable_l2_prefetch,
+    void*           cuda_stream
+);
+
+/* Execute Op-2 device-side closed loop:
+ * uncompressed BF16 lm_head (argmax/verify) + accept + KV commit + 3-layer DSpark draft step. */
+ds41_status_t ds41_m2_run_op2_interstep(
+    ds41_m2_megakernel_ws_t* ws,
+    const ds41_m2_op2_ptrs_t* op2,
+    const uint16_t* d_hidden_bf16,     /* [M, 5120] */
+    const int32_t*  d_draft_tokens,    /* [M] candidate tokens */
+    int32_t*        d_accepted_tokens, /* [M] accepted tokens */
+    int32_t*        d_accept_len,      /* [1] device accept count */
+    int32_t*        d_kv_pos,          /* [1] device KV sequence cursor */
+    int32_t*        d_next_draft_out,  /* [K_draft] next draft token IDs */
+    int32_t         M,
+    int32_t         K_draft,
+    void*           cuda_stream
+);
+
 #ifdef __cplusplus
 }
 #endif
