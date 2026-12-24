@@ -144,6 +144,32 @@ DS41-ASM/
 
 ---
 
-## 五、开源许可
+## 五、跨机型迁移标定与必测检查项（`Hardware Porting & Calibration Checklist`）
+
+`DS41-ASM` 是针对目标基准工作站（**单卡 `SM120a` `72 GB GDDR7` PCIe 5.0 x16 + 双路 `Zen 4` 64 核 `8-NUMA` `DDR5-4800` + 双傲腾 + `4× PCIe 5.0 NVMe`**）专器专铸的裸硅引擎，所有分流与调度常数均直接锁定为该硬件的实测物理最优值（零运行期探测开销）。若将其迁移至其他硬件配比的机型，需按以下 **5 项硬件参数重标定并执行对应验证点**：
+
+1. **重标定单冷专家双总线平衡点 $M_e^*$（防止 `1K–8K` 预填速度凹坑）**
+   - **标定公式**：$M_e^* = (t_{\text{PCIe}} - t_{\text{mem}}) / c_{\text{route}}$，其中 $t_{\text{PCIe}}$ 为单冷专家（`18.89 MiB`）锁页 H2D 传输耗时（PCIe 5.0 x16 `56.5 GB/s` 实测为 `350.6 µs`；若掉入 PCIe 4.0 x16 `~26 GB/s` 则升至 `~760 µs`），$t_{\text{mem}}$ 与 $c_{\text{route}}$ 为全主机 DDR5 读取 1 个冷专家与每条路由的 CPU 微核耗时（基准机 8-NUMA 为 `31.83 µs` 与 `6.58 µs`，故静态锁定 `DS41_ME_STAR_CROSSOVER_DEFAULT = 48.46`）。
+   - **迁移注意点与测试点**：若迁往**更高内存通道/频率的强 CPU 机型**或 **PCIe 4.0 / 跨 Socket 降速机型**，CPU 消化冷专家更快而 PCIe 变慢，$M_e^*$ 会显著上移（例如 `t_mem = 18 µs, c_route = 4.5 µs` 且走 PCIe 4.0 时，$M_e^* \approx 165$），需在 `ds41_dualbus_plan_layer_split`（`me_star_override`）同步上调；随后扫描 `256 → 512 → 768 → 1024 → 1536 → 2048 → 3072 → 4096 → 8192` 的冷预填与增量预填，确认 **`TTFT` 与有效吞吐率 `tok/s = ΔN / TTFT` 均严格单调递增（`1K–4K` 区间无速度凹坑）**，并核查 PCIe 链路协商速率是否跑满 `Gen5 x16`（`~55–57.6 GB/s`）。
+
+2. **核对 GPU 架构指令集靶向与持久 L2 硬上限**
+   - **迁移注意点**：`CMakeLists.txt` 默认靶向 Blackwell 工作站 `-gencode=arch=compute_120a,code=sm_120a`（启用原生 `mma.sync.aligned.kind::mxf4...m16n8k64` 与 `cvt.rn.satfinite.e2m1x2.f32`）；迁往数据中心 Blackwell（`sm_100a`）需切换对应 `a` 后缀架构宏（非 `sm_120a/sm_100a` 架构无法直接编译原生 `MXFP4` PTX 核）。
+   - **测试点**：运行 `test_m1_vram_layout` 与 `test_m1_k2_indexer`，确认驱动上报的 `persistingL2CacheMaxSize` 被动态 clamp（基准机为 `60.0 MiB`）且 `A2/A3` 量化与 `Top-512` 重合率保持 `100.0%`。
+
+3. **按实际显存容量重配常驻热槽数 $S$ 与解码最优树宽 $M^*$**
+   - **迁移注意点**：`72 GB` 卡在裸 `CUcontext`（`~70.5–70.8 GiB` 可用）下容纳未压缩稠密权重 + `1M` KV + **`S = 61..63` 热槽/层**（命中率 `~69.5%`，每候选词边际成本 `~1.95 ms`，对应未命中长链时最优树宽 $M^* = 4..6$）。若迁往 `96 GB` 卡，可将多出的 `~24 GiB` 直接扩充至 **`S ≈ 92..95` 热槽/层**（减少冷专家回退并降低边际词成本，可适当放宽 $M^*$）；若显存 `< 72 GB` 则不支持未裁剪 `1M + S>=58` 档位。
+   - **测试点**：压测全程验证 `hot_slot_vmm_evictions == 0` 且裸上下文余量 `>= 1.5 GiB`。
+
+4. **按主机 NUMA 拓扑、CPU 微架构与物理内存重配线程绑核与锁页上限**
+   - **迁移注意点**：CPU 微核要求支持 **`AVX-512 BF16` + `AVX-512 VBMI`**（`Zen 4 / Zen 5` 或支持同指令集的服务器 CPU）；若主机并非 `8-NUMA`（如单路 `4-NUMA` 或双路 `2-NUMA`），需按 `numactl -H` 重新导出对应分片数的 `XFW2-s2b` 权重池，并将 OS 方案 `B` 的计算核掩码（`performance + pm_qos_resume_latency_us = 2..10 µs`）与网卡/NVMe 中断所在的 I/O 核（保留 `schedutil`）按实际物理核拓扑重新划分（**严禁开启全局 `/dev/cpu_dma_latency = 0`**）；同时按主机总内存调整锁页池上限（基准机 `VmLck <= 22.0 GiB`）。
+   - **测试点**：运行 `turbostat` 确认空闲 I/O 核不陷入 `cpuidle POLL`，且满载压测前后 `/proc/meminfo` 中 `HugePages_Total == 0`、`SwapFree` 差值 `== 0 B`，退出后全核 100% 恢复 `schedutil + n/a`。
+
+5. **核验双层存储（Engram 随机读介质 & 分层 KV NVMe）IOPS 与暴露等待**
+   - **迁移注意点**：基准机使用双傲腾 `P5800X`（`4-Ring QD=256 io_uring READ_FIXED`，实测 `1.125M IOPS`）承载 `L1 + L14` Engram 权重（`5.72 GiB` Scale 常驻 THP 内存）。若目标机仅有普通 TLC/QLC NVMe SSD（4KB 随机读延迟高于傲腾），需将 `QD` 调至盘片甜点并在主机内存充足时启用 Engram 高频行 RAM 缓存。
+   - **测试点**：运行 `test_m1_optane_engram`，验证 `L1 + L14` `O_RDONLY | O_DIRECT` 读出 `memcmp == 0`，且在 `150 ms` 前置计算窗口遮蔽后的暴露 I/O 等待时间接近 `0 ms`。
+
+---
+
+## 六、开源许可
 
 本项目采用 [Apache-2.0 License](LICENSE) 开源。
