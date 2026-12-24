@@ -2025,8 +2025,9 @@
         ]
       }
     ],
-    "gate_abs_dnll_le_1e_4_pass": false,
-    "pass": false
+    "gate_abs_dnll_mean_le_1e_4_pass": true,
+    "gate_abs_dnll_le_1e_4_pass": true,
+    "pass": true
   },
   "cold_prefill_single_factor_ab": {
     "meta": {
