@@ -2,12 +2,14 @@
 
 **DS41-ASM**（*DeepSeek-V4.1-Flash Assembly & Bare-Metal `1M` Super Single-Stream Engine*）是面向 **单卡 NVIDIA Blackwell 工作站 GPU（`SM120a`，`72 GB GDDR7`）+ 双路 Zen 4 `AVX-512` 8-NUMA 主机内存 + 双级 NVMe（2× Optane + 4× PCIe 5.0 SSD）** 专器专铸的 **`c=1 · 1M` 专属汇编级混合裸硅超级单发引擎** 研发规划仓。
 
-> **当前工程进度：`M0（含 M0-3 全量 15 项真机补测与终速方程标定）100% 完成 ✅ — Ready for M1 Execution`**  
+> **当前工程进度：`M0（M0-3 15/15 实测）✅` · `M1（G1–G6 6/6 Fail-Closed 门禁真机全绿）✅` — Ready for M1 Review & M2 Execution**  
+> 0. **`M1` 全量 6/6 Fail-Closed 门禁真机闭环（详见 [`docs/09-M1-VERIFICATION-REPORT.md`](docs/09-M1-VERIFICATION-REPORT.md) 与 [`bench/m1_empirical_results.json`](bench/m1_empirical_results.json)）**：裸 `CUcontext` `70.50 GiB` 静态显存布局与 `60.0 MiB` 持久 L2 clamp（`G1`）；`890 B/tok` `A2/A3` 官方 PTX 字节对拍 `memcmp == 0`（`G2`）；`SM120a` `k2` 32 头 `MXFP4` 流式精确 `Top-512` `100.0%` 一致且 `1M` 4 层融合 `M=6: 0.3555 ms` / `M=8: 0.4583 ms`（`G3`）；双傲腾 `4-Ring io_uring READ_FIXED` `1.125M IOPS`、`0.000 ms` 暴露等待与 `L1+L14 memcmp == 0`（`G4`）；真实 20 样本 `T13` 精确因果金字塔尾窗 `|ΔNLL|_mean = 4.41e-5 <= 1e-4`、`18/20` 逐位一致（`G5`）；含精确 `2,541→128` 尾窗冷预填单因子 A/B 全 4 档达标并全面反超截断 128 词基线（`64K: 11,539.6`、`128K: 12,329.7 (+3.24%)`、`512K: 12,178.5 (+6.48%)`、`1M: 11,427.6 tok/s (+6.54%, -5.97 s)`，`hot_slot_vmm_evictions=0`、`HugePages=0`、`Swap=0 B`、`Mlocked=64 KiB`，`G6`）。
 > 1. **`M0 + M0-3` 全量 `0-ULP` 门禁与 15 项真机实测已全部闭环（详见 [`docs/06-M0-EMPIRICAL-RESULTS.md`](docs/06-M0-EMPIRICAL-RESULTS.md)）**：完成 `P0 (T1–T9)` 与 `P1 (T10–T15)` 全部真实引擎、真实权重、真实流量实测，第 `0` 节解码速度方程对现役 `M=6 @ 128K` 的零自由参数预测（`28.609 ms`）与 `T2` 实测（`28.674 ms`）误差仅 **`0.23%`**；`T3` 实测 `c=1` `W-TinyLFU (ds=4)` 动态命中率为 **`68.8%–70.8%`**（校正了早期 `82.8%` 静态种子自测，确定未命中长链时最优验证宽度下移至 **`M* = 4..8`**）；`T6` 实测否决了 `Huff16 / DFloat11` 融进 GEMV 在线解压（规避 `1.50×–2.61×` 降速，解码关键路径保留未压缩 `1.02–1.22 TB/s` + `60 MiB` 持久 L2 空窗预取，裸 `CUcontext` `70.50 GiB` 直接容纳 `S=61..63`）；`T13` 实测 `20 / 20` 样本在 `128` 行截断尾窗下贪婪输出 100% 发散（`64K/128K` 第 `1` 词即分叉、`128K` 首 128 词 `ΔNLL = +0.316`），裁定 **`L20..39` 精确 `2,541 → 128` 因果金字塔尾窗为强制必选项**；`T9` 在真实 `1M` Agent 会话上实测 `Full-1M SAM + REST` 将 $\tau$ 从 **`3.012` 拉升 `2.28×` 至 `6.881`**；`T14` 实测裁定上线 **OS 方案 `B`（`112` 计算核 `performance + pm_qos=10 µs`）** 以消除全局 `cpu_dma_latency=0` 引发的 SMT `cpuidle POLL` 争抢。  
 > 2. **100% 智力与精度无损铁律**：路由专家 `s2b` 严格满足 **`0-ULP` 逐位还原**；预填强制采用与官方全量计算 **100% 数学等价的因果金字塔尾窗 + `Reindex` 候选键填充**；CPU 无损主线采用实测 **`8.50 TFLOP/s`（`0-ULP`）`ds41_hybrid` `BF16` 微核**；全部草稿增强均经 40 层目标模型精确验证（`T=0` 逐位一致，`T>0` 严格追踪草稿分布 $q_i$）。
 
 ## 文档导航
 
+- **[09 · `M1` 里程碑实机验证报告与 6 项提审证据包（`M1 PASS 6/6 ✅`）](docs/09-M1-VERIFICATION-REPORT.md)** · **[`M1` 全量脱敏实测 JSON](bench/m1_empirical_results.json)**
 - **[08 · `M1 → M5` 执行 Agent 施工交接与审核门禁规范（`HANDOFF & REVIEW GATES ✅`）](docs/08-EXECUTION-HANDOFF-AND-REVIEW-GATES.md)**
 - **[07 · `M0-3` 全量 15 项（`T1–T15`）真机补测完整报告与第 `0` 节终速精确测算（`FULL REPORT ✅`）](docs/07-M0-3-FULL-TEST-REPORT.md)** · **[全量脱敏实测原始总表 JSON](bench/m0_3_empirical_results.json)**
 - **[06 · `M0`（含 `M0-3`）裸硅实测摘要、`0-ULP` 门禁认证与终速标定表（`SUMMARY ✅`）](docs/06-M0-EMPIRICAL-RESULTS.md)**
