@@ -47,6 +47,8 @@ add_library(ds41_asm SHARED
     csrc/optane_engram_uring.cpp
     csrc/prefill_dualbus_pyramid.cpp
     csrc/engine_zen4.cpp
+    csrc/tiered_kvstore_uring.cpp
+    csrc/stage_dma_and_nvme_p2p.cpp
     kernels_sm120/k1_mhc_norm_mxfp8.cu
     kernels_sm120/k2_fp4_mla_stream_topk.cu
     kernels_sm120/k3_invrope_woa_wob_post.cu
@@ -104,6 +106,17 @@ target_compile_options(test_m2_sm120_megakernel PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:${DS41_CUDA_FLAGS}>
 )
 target_link_libraries(test_m2_sm120_megakernel PRIVATE ds41_asm)
+
+# ---- M3 Tiered KV Store, Non-128 Snapshot, Dual-Bus <16K & EBD Verification Binaries ----
+add_executable(test_m3_tiered_kv_and_snapshot tests/test_m3_tiered_kv_and_snapshot.cpp)
+target_compile_options(test_m3_tiered_kv_and_snapshot PRIVATE ${DS41_CXX_FLAGS})
+target_link_libraries(test_m3_tiered_kv_and_snapshot PRIVATE ds41_asm)
+
+add_executable(test_m3_dualbus_and_ebd tests/test_m3_dualbus_and_ebd.cu)
+target_compile_options(test_m3_dualbus_and_ebd PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:${DS41_CUDA_FLAGS}>
+)
+target_link_libraries(test_m3_dualbus_and_ebd PRIVATE ds41_asm)
 
 option(DS41_BUILD_ASAN_TESTS "Build ASan/UBSan CPU verification target" ON)
 if(DS41_BUILD_ASAN_TESTS)

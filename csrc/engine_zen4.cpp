@@ -1580,12 +1580,28 @@ ds41_status_t ds41_zen4_forward_layer(
 
     uint64_t tok_mask[4] = {0, 0, 0, 0};
     uint64_t routes = 0;
+    size_t max_rows = 0;
     for (int32_t g = 0; g < num_groups; ++g) {
         routes += groups[g].m;
+        size_t end_row = static_cast<size_t>(groups[g].row_base) + groups[g].m;
+        if (end_row > max_rows) max_rows = end_row;
         for (uint8_t t = 0; t < groups[g].m; ++t) {
             uint8_t tid = groups[g].tokens[t];
             tok_mask[tid >> 6] |= (1ULL << (tid & 63u));
         }
+    }
+
+    // Lazily grow interleaved THP mid_bf16 for bulk prefill batches (MT up to 64/expert)
+    size_t need_mid_bytes = (max_rows * eng->inter * sizeof(uint16_t) + 4095ULL) & ~4095ULL;
+    if (need_mid_bytes > eng->mid_bf16_bytes) {
+        void* mp = ::mmap(nullptr, need_mid_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mp == MAP_FAILED) return DS41_ERR_OOM;
+        unsigned long all_mask = (1UL << kNumNodes) - 1UL;
+        ::mbind(mp, need_mid_bytes, MPOL_INTERLEAVE, &all_mask, 64, 0);
+        ::madvise(mp, need_mid_bytes, MADV_HUGEPAGE);
+        if (eng->mid_bf16) ::munmap(eng->mid_bf16, eng->mid_bf16_bytes);
+        eng->mid_bf16 = static_cast<uint16_t*>(mp);
+        eng->mid_bf16_bytes = need_mid_bytes;
     }
 
     const uint64_t next_seq = eng->job_seq.v.load(std::memory_order_relaxed) + 1ULL;

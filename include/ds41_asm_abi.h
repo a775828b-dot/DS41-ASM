@@ -823,6 +823,260 @@ ds41_status_t ds41_m2_run_op2_interstep(
     void*           cuda_stream
 );
 
+// ============================================================================
+// 7. M3: Tiered KV Store (16 GiB DDR5 ZKV1 + 100 GiB 4xNVMe io_uring) &
+//        Non-128-Aligned Exact Turn-End Snapshot (L2/8/14 c=2 Compressor)
+// ============================================================================
+#define DS41_KV_PAGE_TOKENS             128
+#define DS41_KV_PAGE_BYTES              113920   /* 128 * 890 B/tok (L2,8,14 c=2 + L20 c=1) */
+#define DS41_KV_NVME_SLOT_BYTES         114688   /* 28 * 4096 B (O_DIRECT 4K aligned) */
+#define DS41_KV_NUM_NVME_DRIVES         4
+#define DS41_KV_COMPRESSOR_LAYERS       3        /* L2, L8, L14 (c=2 ratio) */
+#define DS41_KV_COMPRESSOR_DIM          512
+#define DS41_KV_SWA_TOTAL_LAYERS        43       /* 40 main + 3 DSpark draft */
+#define DS41_KV_SWA_LAYER_BYTES         (DS41_SWA_WINDOW * DS41_SWA_V41_BYTES) /* 67,584 B */
+#define DS41_SNAPSHOT_MAGIC             0x315353445334314DU /* "M14SDSS1" */
+
+/* Non-128-aligned exact turn-end continuation snapshot (~2.902 MiB).
+ * Bit-exact parity with DeepSeek-V4.1-Flash continuation_layout:
+ *   - 40 main + 3 DSpark SWA windows (128 * 528 B/layer)
+ *   - L2 / L8 / L14 c=2 Compressor half-group residual state (pending_values, pending_gates, pending_position)
+ *   - Partial tail page (seq_len % 128 tokens, 113,920 B max)
+ *   - last_hidden[5120] BF16 + consumed_tokens + engram_history[3] + SHA-256 digest */
+typedef struct ds41_compressor_half_state_s {
+    int32_t layer_id;                            /* 2, 8, or 14 */
+    int32_t has_pending;                         /* 1 iff seq_len is odd (half-group residual active) */
+    int64_t pending_position;                    /* exact token position of pending half-pair */
+    float   pending_values[DS41_KV_COMPRESSOR_DIM];
+    float   pending_gates[DS41_KV_COMPRESSOR_DIM];
+} ds41_compressor_half_state_t;
+
+typedef struct ds41_exact_snapshot_s {
+    uint64_t magic;
+    uint32_t version;
+    uint32_t flags;
+    int64_t  consumed_tokens;                    /* arbitrary odd / non-128-aligned token count */
+    int64_t  engram_history[3];
+    uint32_t num_full_pages;                     /* consumed_tokens / 128 */
+    uint32_t tail_tokens;                        /* consumed_tokens % 128 */
+    uint8_t  sha256[32];                         /* SHA-256 over payload fields below */
+    ds41_compressor_half_state_t comp[DS41_KV_COMPRESSOR_LAYERS];
+    uint8_t  tail_page_kv[DS41_KV_PAGE_BYTES];   /* residual tail page (890 B/tok) */
+    uint8_t  swa_windows[DS41_KV_SWA_TOTAL_LAYERS][DS41_KV_SWA_LAYER_BYTES];
+    uint16_t last_hidden_bf16[DS41_HIDDEN_SIZE];
+} ds41_exact_snapshot_t;
+
+typedef struct ds41_tiered_kv_config_s {
+    uint64_t    ram_tier_bytes;                  /* default 16 GiB DDR5 ZKV1 (MPOL_INTERLEAVE, HugePages=0) */
+    uint64_t    nvme_tier_bytes;                 /* default 100 GiB logical across 4xNVMe */
+    const char* nvme_dirs[DS41_KV_NUM_NVME_DRIVES]; /* 4 NVMe mount dirs; MUST NOT be on root '/' */
+    int32_t     num_nvme_drives;                 /* 1..4 (default 4) */
+    int32_t     uring_qd;                        /* default 256 per drive */
+    int32_t     preallocate_nvme;                /* 0=sparse fallocate-on-demand, 1=eager */
+} ds41_tiered_kv_config_t;
+
+typedef struct ds41_tiered_kv_stats_s {
+    uint64_t ram_capacity_pages;
+    uint64_t ram_used_pages;
+    uint64_t nvme_capacity_pages;
+    uint64_t nvme_used_pages;
+    uint64_t ram_hits;
+    uint64_t nvme_hits;
+    uint64_t misses;
+    uint64_t evictions_to_nvme;
+    uint64_t bytes_written_nvme;
+    uint64_t bytes_read_nvme;
+    double   last_nvme_write_gbs;
+    double   last_nvme_read_gbs;
+    double   last_ram_load_ms;
+    int32_t  root_fs_guard_passed;               /* 1 iff zero NVMe paths reside on root '/' */
+} ds41_tiered_kv_stats_t;
+
+typedef struct ds41_tiered_kvstore_s ds41_tiered_kvstore_t;
+
+ds41_status_t ds41_tiered_kv_create(
+    const ds41_tiered_kv_config_t* cfg,
+    ds41_tiered_kvstore_t** out_store
+);
+
+/* Put a batch of 128-token KV pages (113,920 B each) into Tier-1 DDR5 ZKV1 (evicting LRU to 4xNVMe). */
+ds41_status_t ds41_tiered_kv_put_pages(
+    ds41_tiered_kvstore_t* store,
+    const uint64_t* page_keys,
+    const uint8_t* const* src_pages,
+    int32_t num_pages,
+    int32_t force_spill_nvme
+);
+
+/* Get a batch of 128-token KV pages from Tier-1 DDR5 ZKV1 or Tier-2 4xNVMe io_uring O_DIRECT. */
+ds41_status_t ds41_tiered_kv_get_pages(
+    ds41_tiered_kvstore_t* store,
+    const uint64_t* page_keys,
+    uint8_t* const* dst_pages,
+    int32_t num_pages,
+    int32_t* out_found_count
+);
+
+/* Direct 4xNVMe striped io_uring batch write/read benchmark & persistence helper. */
+ds41_status_t ds41_tiered_kv_nvme_write_batch(
+    ds41_tiered_kvstore_t* store,
+    const uint64_t* page_keys,
+    const uint8_t* contiguous_src,  /* [num_pages, DS41_KV_PAGE_BYTES] */
+    int32_t num_pages,
+    double* out_wall_ms
+);
+
+ds41_status_t ds41_tiered_kv_nvme_read_batch(
+    ds41_tiered_kvstore_t* store,
+    const uint64_t* page_keys,
+    uint8_t* contiguous_dst,        /* [num_pages, DS41_KV_PAGE_BYTES] */
+    int32_t num_pages,
+    double* out_wall_ms
+);
+
+/* Compute deterministic SHA-256 (FIPS 180-4) over arbitrary byte buffer. */
+void ds41_sha256(const void* data, size_t len, uint8_t out_digest[32]);
+
+/* Finalize (stamp magic + SHA-256) and verify/persist non-128-aligned exact turn-end snapshot. */
+ds41_status_t ds41_snapshot_seal(ds41_exact_snapshot_t* snap);
+ds41_status_t ds41_snapshot_verify(const ds41_exact_snapshot_t* snap);
+ds41_status_t ds41_tiered_kv_save_snapshot(
+    ds41_tiered_kvstore_t* store,
+    uint64_t session_key,
+    const ds41_exact_snapshot_t* snap
+);
+ds41_status_t ds41_tiered_kv_load_snapshot(
+    ds41_tiered_kvstore_t* store,
+    uint64_t session_key,
+    ds41_exact_snapshot_t* out_snap
+);
+
+/* Exact c=2 Compressor reference step (pairs even/odd tokens, emits compressed KV + updates half-group state). */
+ds41_status_t ds41_compressor_c2_step(
+    ds41_compressor_half_state_t* state,
+    int64_t token_pos,
+    const float* kv_in_512,
+    const float* gate_in_512,
+    float* out_compressed_512,
+    int32_t* out_emitted
+);
+
+ds41_status_t ds41_tiered_kv_get_stats(
+    const ds41_tiered_kvstore_t* store,
+    ds41_tiered_kv_stats_t* out_stats
+);
+
+void ds41_tiered_kv_destroy(ds41_tiered_kvstore_t* store);
+
+// ============================================================================
+// 8. M3: All-40-Layer <16K Dual-Bus PCIe || CPU Engine, W-TinyLFU (ds=4)
+//        Zero-Eviction Hot-Slot Swapper & EBD SHA-256 Determinism Verifier
+// ============================================================================
+#define DS41_M3_FINE_BUCKET_COUNT 10
+/* Fine-grained < 16K buckets eliminating 1K-4K crater:
+ * 256, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192 */
+
+typedef struct ds41_m3_bucket_plan_s {
+    int32_t bucket_tokens;          /* selected bucket in {256..8192} */
+    int32_t num_hot_experts;
+    int32_t num_pcie_cold_experts;
+    int32_t num_cpu_cold_experts;
+    int32_t num_pcie_tiles;         /* ceil(num_pcie_cold / 32) */
+    int32_t pcie_cold_eids[DS41_NUM_EXPERTS];
+    int32_t cpu_cold_eids[DS41_NUM_EXPERTS];
+    double  crossover_me_star;
+    double  est_pcie_ms;
+    double  est_cpu_ms;
+    double  est_layer_ms;
+} ds41_m3_bucket_plan_t;
+
+/* Select smallest fine-grained < 16K bucket >= n_tokens (never jumps to 2048 global cliff!). */
+int32_t ds41_m3_select_fine_bucket(int32_t n_tokens);
+
+/* Plan continuous PCIe || CPU split for ANY layer l in [0..39] and ANY token count T < 16K. */
+ds41_status_t ds41_m3_plan_all40l_dualbus(
+    int32_t layer_id,
+    int32_t n_tokens,
+    const int32_t expert_token_counts[DS41_NUM_EXPERTS],
+    const uint8_t is_hot_slot[DS41_NUM_EXPERTS],
+    double me_star_override,
+    ds41_m3_bucket_plan_t* out_plan
+);
+
+/* Execute one full layer concurrently: 12-Slab PCIe 5.0 H2D for heavy cold experts
+ * IN PARALLEL WITH 8-NUMA Zen 4 ds41_hybrid BulkMoeForward for light cold experts! */
+ds41_status_t ds41_m3_exec_dualbus_layer(
+    ds41_stage12_dma_t* stage_dma,
+    ds41_zen4_engine_t* zen4_eng,
+    int32_t layer_id,
+    const ds41_m3_bucket_plan_t* plan,
+    const uint16_t* x_bf16,
+    int32_t num_tokens,
+    const ds41_zen4_group_t* cpu_groups,
+    int32_t num_cpu_groups,
+    void* const* d_ring_ptrs,
+    int32_t n_ring_bufs,
+    float* cpu_out_f32,
+    uint16_t* cpu_out_bf16,
+    double* out_pcie_ms,
+    double* out_cpu_ms,
+    double* out_parallel_wall_ms
+);
+
+/* Zero-blocking background W-TinyLFU (ds=4) hot-slot swapper with hard 0-eviction VMM guard. */
+typedef struct ds41_wtinylfu_swapper_s ds41_wtinylfu_swapper_t;
+
+typedef struct ds41_wtinylfu_stats_s {
+    int32_t  num_layers;
+    int32_t  hot_slots_per_layer;
+    int32_t  max_swaps_per_step;
+    uint64_t total_steps;
+    uint64_t total_routes_observed;
+    uint64_t total_hot_hits;
+    uint64_t total_cold_misses;
+    uint64_t total_swaps_committed;
+    uint64_t hot_slot_vmm_evictions; /* HARD INVARIANT: MUST REMAIN 0 (never cuMemUnmap!) */
+    double   hit_rate_pct;
+} ds41_wtinylfu_stats_t;
+
+ds41_status_t ds41_wtinylfu_create(
+    int32_t num_layers,
+    int32_t hot_slots_per_layer,
+    int32_t max_swaps_per_step,     /* default 4 (ds=4) */
+    ds41_wtinylfu_swapper_t** out_sw
+);
+
+/* Observe routed experts for one layer and update W-TinyLFU sketch + EMA scores. */
+ds41_status_t ds41_wtinylfu_observe_layer(
+    ds41_wtinylfu_swapper_t* sw,
+    int32_t layer_id,
+    const int32_t* expert_ids,
+    int32_t num_routes
+);
+
+/* Plan & commit up to max_swaps_per_step in-place slot replacements (0 VMM unmap, 0 blocking).
+ * If d_hot_pool_base != NULL and stage_dma != NULL, performs real async H2D weight swap on dma_stream. */
+ds41_status_t ds41_wtinylfu_step_commit(
+    ds41_wtinylfu_swapper_t* sw,
+    ds41_stage12_dma_t* stage_dma,
+    void* d_hot_slot_scratch,       /* optional GPU destination slot buffer */
+    int32_t* out_swaps_this_step
+);
+
+/* Query hot-slot bitmask for a layer (1 iff expert is resident in one of the S=63 hot slots). */
+ds41_status_t ds41_wtinylfu_get_hot_mask(
+    const ds41_wtinylfu_swapper_t* sw,
+    int32_t layer_id,
+    uint8_t out_is_hot[DS41_NUM_EXPERTS]
+);
+
+ds41_status_t ds41_wtinylfu_get_stats(
+    const ds41_wtinylfu_swapper_t* sw,
+    ds41_wtinylfu_stats_t* out_stats
+);
+
+void ds41_wtinylfu_destroy(ds41_wtinylfu_swapper_t* sw);
+
 #ifdef __cplusplus
 }
 #endif
