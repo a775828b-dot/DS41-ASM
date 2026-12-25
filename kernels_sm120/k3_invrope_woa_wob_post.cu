@@ -578,6 +578,175 @@ __global__ void __launch_bounds__(256, 4) k3_l2_prefetch_kernel(
 
 static float* g_router_logits_dev = nullptr;
 static __nv_bfloat16* g_shared_mid_bf16_dev = nullptr;
+static uint32_t* g_k3_router_arrive_dev = nullptr;
+static uint32_t* g_k3_pregate_arrive_dev = nullptr;
+
+// Helper: L2-coherent global float load after __threadfence() in fused last-CTA reduction
+__device__ __forceinline__ float k3_ld_global_cg_f32(const float* ptr) {
+    float v;
+    asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(v) : "l"(ptr));
+    return v;
+}
+
+// Kernel 3B-FUSED: Single-Launch 96-CTA (4 experts/CTA) Router Gate GEMV + Last-CTA Warp-Parallel Top-6!
+// Eliminates 40 separate k3_router_top6_select kernel launches + drain gaps per decode step!
+// CUDA-Graph replay safe: 96th CTA resets arrive_counter to 0 before returning.
+template <int M_VAL>
+__global__ void __launch_bounds__(128, 4) k3_router_fused_top6_kernel(
+    const __nv_bfloat16* __restrict__ x_bf16,
+    const __nv_bfloat16* __restrict__ gate_w_bf16,
+    const float* __restrict__ gate_bias_f32,
+    const int32_t* __restrict__ d_num_valid_tokens,
+    float* __restrict__ logits_f32,
+    float* __restrict__ selected_logits_out,
+    int32_t* __restrict__ topk_ids,
+    float* __restrict__ topk_weights,
+    uint32_t* __restrict__ arrive_counter,
+    int32_t m_offset,
+    float routed_scaling_factor
+) {
+    constexpr int H = DS41_HIDDEN_SIZE;
+    constexpr int N_VEC8 = H >> 3; // 640
+    constexpr int E_PER_CTA = 4;   // 96 CTAs * 4 = 384 exact!
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int e_base = blockIdx.x * E_PER_CTA;
+
+    uint64_t ef_pol = 0ULL;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(ef_pol));
+
+    __shared__ float sm_acc[4][M_VAL];
+
+    #pragma unroll 1
+    for (int de = 0; de < E_PER_CTA; ++de) {
+        const int e = e_base + de;
+        const uint4* wv = reinterpret_cast<const uint4*>(gate_w_bf16 + static_cast<size_t>(e) * H);
+        float acc[M_VAL];
+        #pragma unroll
+        for (int m = 0; m < M_VAL; ++m) acc[m] = 0.0f;
+
+        #pragma unroll 1
+        for (int i = tid; i < N_VEC8; i += 128) {
+            uint4 w4;
+            asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                         : "=r"(w4.x), "=r"(w4.y), "=r"(w4.z), "=r"(w4.w)
+                         : "l"(wv + i), "l"(ef_pol));
+            const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&w4);
+            float2 wf0 = __bfloat1622float2(wb[0]);
+            float2 wf1 = __bfloat1622float2(wb[1]);
+            float2 wf2 = __bfloat1622float2(wb[2]);
+            float2 wf3 = __bfloat1622float2(wb[3]);
+            #pragma unroll
+            for (int m = 0; m < M_VAL; ++m) {
+                const uint4* xv = reinterpret_cast<const uint4*>(x_bf16 + static_cast<size_t>(m) * H);
+                uint4 x4 = __ldg(xv + i);
+                const __nv_bfloat162* xb = reinterpret_cast<const __nv_bfloat162*>(&x4);
+                float2 xf0 = __bfloat1622float2(xb[0]);
+                float2 xf1 = __bfloat1622float2(xb[1]);
+                float2 xf2 = __bfloat1622float2(xb[2]);
+                float2 xf3 = __bfloat1622float2(xb[3]);
+                acc[m] = fmaf(wf0.x, xf0.x, fmaf(wf0.y, xf0.y, acc[m]));
+                acc[m] = fmaf(wf1.x, xf1.x, fmaf(wf1.y, xf1.y, acc[m]));
+                acc[m] = fmaf(wf2.x, xf2.x, fmaf(wf2.y, xf2.y, acc[m]));
+                acc[m] = fmaf(wf3.x, xf3.x, fmaf(wf3.y, xf3.y, acc[m]));
+            }
+        }
+        #pragma unroll
+        for (int m = 0; m < M_VAL; ++m) {
+            float s = warp_sum_f32(acc[m]);
+            if (lane == 0) sm_acc[warp][m] = s;
+        }
+        __syncthreads();
+        if (tid < M_VAL) {
+            float total = sm_acc[0][tid] + sm_acc[1][tid] + sm_acc[2][tid] + sm_acc[3][tid];
+            logits_f32[static_cast<size_t>(tid) * DS41_NUM_EXPERTS + e] = total;
+        }
+        __syncthreads();
+    }
+
+    __shared__ uint32_t s_is_last;
+    __threadfence();
+    if (tid == 0) {
+        uint32_t prev = atomicAdd(arrive_counter, 1u);
+        if (prev == gridDim.x - 1u) {
+            *arrive_counter = 0u;
+            s_is_last = 1u;
+        } else {
+            s_is_last = 0u;
+        }
+    }
+    __syncthreads();
+    if (!s_is_last) return;
+
+    // Last CTA: 4 warps handle m = warp, warp+4 (covers M_VAL = 1..8 in parallel!)
+    for (int m = warp; m < M_VAL; m += 4) {
+        const int global_m = m_offset + m;
+        if (d_num_valid_tokens != nullptr && global_m >= __ldg(d_num_valid_tokens)) {
+            if (lane < DS41_TOPK_EXPERTS) {
+                if (selected_logits_out) selected_logits_out[m * DS41_TOPK_EXPERTS + lane] = 0.0f;
+                topk_ids[m * DS41_TOPK_EXPERTS + lane] = -1;
+                topk_weights[m * DS41_TOPK_EXPERTS + lane] = 0.0f;
+            }
+            continue;
+        }
+        const float* row = logits_f32 + static_cast<size_t>(m) * DS41_NUM_EXPERTS;
+        float raw_sc[12];
+        float sel_sc[12];
+        #pragma unroll
+        for (int i = 0; i < 12; ++i) {
+            int e = (i << 5) + lane;
+            float z = k3_ld_global_cg_f32(row + e);
+            float sp = fmaxf(z, 0.0f) + log1pf(__expf(-fabsf(z)));
+            float sc = sqrtf(fmaxf(sp, 0.0f));
+            raw_sc[i] = sc;
+            sel_sc[i] = sc + (gate_bias_f32 ? __ldg(gate_bias_f32 + e) : 0.0f);
+        }
+
+        int ids[DS41_TOPK_EXPERTS];
+        float ws[DS41_TOPK_EXPERTS];
+        float sels[DS41_TOPK_EXPERTS];
+        float wsum = 0.0f;
+
+        #pragma unroll
+        for (int k = 0; k < DS41_TOPK_EXPERTS; ++k) {
+            float best_v = -1e30f;
+            int best_e = -1;
+            float best_raw = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 12; ++i) {
+                const int e = (i << 5) + lane;
+                if (sel_sc[i] > best_v || (sel_sc[i] == best_v && e > best_e)) {
+                    best_v = sel_sc[i];
+                    best_e = e;
+                    best_raw = raw_sc[i];
+                }
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
+                int oe   = __shfl_xor_sync(0xFFFFFFFFu, best_e, off);
+                float oraw = __shfl_xor_sync(0xFFFFFFFFu, best_raw, off);
+                if (ov > best_v || (ov == best_v && oe > best_e)) {
+                    best_v = ov;
+                    best_e = oe;
+                    best_raw = oraw;
+                }
+            }
+            if ((best_e & 31) == lane) sel_sc[best_e >> 5] = -1e30f;
+            ids[k] = best_e;
+            ws[k] = best_raw;
+            sels[k] = best_v;
+            wsum += best_raw;
+        }
+        if (lane < DS41_TOPK_EXPERTS) {
+            float inv = routed_scaling_factor / fmaxf(wsum, 1e-20f);
+            if (selected_logits_out) selected_logits_out[m * DS41_TOPK_EXPERTS + lane] = sels[lane];
+            topk_ids[m * DS41_TOPK_EXPERTS + lane] = ids[lane];
+            topk_weights[m * DS41_TOPK_EXPERTS + lane] = ws[lane] * inv;
+        }
+    }
+}
 
 } // namespace
 
@@ -702,6 +871,56 @@ ds41_status_t ds41_k3_fused_shared_expert_bf16(
             } else {
                 k3_shared_w2_tc_kernel<1, 0><<<320, 128, 0, stream>>>(mm_fp8, mm_sf, d_w2_fp8, d_w2_sf, om, chunk);
             }
+        }
+    }
+    return (cudaGetLastError() == cudaSuccess) ? DS41_OK : DS41_ERR_CUDA;
+}
+
+ds41_status_t ds41_k3_router_top6_fused(
+    const uint16_t* d_x_bf16,
+    const uint16_t* d_gate_w_bf16,
+    const float*    d_gate_bias_f32,
+    const int32_t*  d_num_valid_tokens,
+    float*          d_logits_ws,
+    float*          d_selected_logits,
+    int32_t*        d_topk_ids,
+    float*          d_topk_weights,
+    uint32_t*       d_arrive_counter,
+    int32_t         M,
+    float           routed_scaling_factor,
+    void*           cuda_stream
+) {
+    if (!d_x_bf16 || !d_gate_w_bf16 || !d_logits_ws || !d_topk_ids || !d_topk_weights || M <= 0 || M > 16) {
+        return DS41_ERR_INVALID_ARG;
+    }
+    if (!d_arrive_counter) {
+        return ds41_k3_router_top6_v2(
+            d_x_bf16, d_gate_w_bf16, d_gate_bias_f32, d_num_valid_tokens,
+            d_logits_ws, d_selected_logits, d_topk_ids, d_topk_weights,
+            M, routed_scaling_factor, cuda_stream
+        );
+    }
+    cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
+    const auto* x_base = reinterpret_cast<const __nv_bfloat16*>(d_x_bf16);
+    const auto* w = reinterpret_cast<const __nv_bfloat16*>(d_gate_w_bf16);
+    constexpr int kRouterCtas = DS41_NUM_EXPERTS / 4; // 96 CTAs = 1 single wave on 110 SMs!
+    for (int32_t m0 = 0; m0 < M; m0 += 8) {
+        const int32_t chunk = (M - m0 >= 8) ? 8 : (M - m0);
+        const auto* x = x_base + static_cast<size_t>(m0) * DS41_HIDDEN_SIZE;
+        float* lg = d_logits_ws + static_cast<size_t>(m0) * DS41_NUM_EXPERTS;
+        float* sel_out = d_selected_logits ? (d_selected_logits + static_cast<size_t>(m0) * DS41_TOPK_EXPERTS) : nullptr;
+        int32_t* ids_out = d_topk_ids + static_cast<size_t>(m0) * DS41_TOPK_EXPERTS;
+        float* w_out = d_topk_weights + static_cast<size_t>(m0) * DS41_TOPK_EXPERTS;
+        switch (chunk) {
+            case 1: k3_router_fused_top6_kernel<1><<<kRouterCtas, 128, 0, stream>>>(x, w, d_gate_bias_f32, d_num_valid_tokens, lg, sel_out, ids_out, w_out, d_arrive_counter, m0, routed_scaling_factor); break;
+            case 2: k3_router_fused_top6_kernel<2><<<kRouterCtas, 128, 0, stream>>>(x, w, d_gate_bias_f32, d_num_valid_tokens, lg, sel_out, ids_out, w_out, d_arrive_counter, m0, routed_scaling_factor); break;
+            case 3: k3_router_fused_top6_kernel<3><<<kRouterCtas, 128, 0, stream>>>(x, w, d_gate_bias_f32, d_num_valid_tokens, lg, sel_out, ids_out, w_out, d_arrive_counter, m0, routed_scaling_factor); break;
+            case 4: k3_router_fused_top6_kernel<4><<<kRouterCtas, 128, 0, stream>>>(x, w, d_gate_bias_f32, d_num_valid_tokens, lg, sel_out, ids_out, w_out, d_arrive_counter, m0, routed_scaling_factor); break;
+            case 5: k3_router_fused_top6_kernel<5><<<kRouterCtas, 128, 0, stream>>>(x, w, d_gate_bias_f32, d_num_valid_tokens, lg, sel_out, ids_out, w_out, d_arrive_counter, m0, routed_scaling_factor); break;
+            case 6: k3_router_fused_top6_kernel<6><<<kRouterCtas, 128, 0, stream>>>(x, w, d_gate_bias_f32, d_num_valid_tokens, lg, sel_out, ids_out, w_out, d_arrive_counter, m0, routed_scaling_factor); break;
+            case 7: k3_router_fused_top6_kernel<7><<<kRouterCtas, 128, 0, stream>>>(x, w, d_gate_bias_f32, d_num_valid_tokens, lg, sel_out, ids_out, w_out, d_arrive_counter, m0, routed_scaling_factor); break;
+            case 8: k3_router_fused_top6_kernel<8><<<kRouterCtas, 128, 0, stream>>>(x, w, d_gate_bias_f32, d_num_valid_tokens, lg, sel_out, ids_out, w_out, d_arrive_counter, m0, routed_scaling_factor); break;
+            default: return DS41_ERR_INVALID_ARG;
         }
     }
     return (cudaGetLastError() == cudaSuccess) ? DS41_OK : DS41_ERR_CUDA;
@@ -1043,7 +1262,7 @@ __global__ void k3_combine_l2_prefetch_kernel(
     }
 
     // Blocks n_comb..109: Zero-PCIe-contention GPU-L2-synchronized 32-byte-sector L2 prefetch!
-    // Hardware physical L2 is 96.0 MiB (60.0 MiB persisting + 36.0 MiB normal), which comfortably
+    // DS4.1 DSA sparse attention reads only Top-512 KV (~0.3 MiB), so physical 96.0 MiB L2 comfortably
     // holds wqa_wkva (10.5 MiB) + wq_b (36.0 MiB) + wo_a (32.0 MiB) = 78.5 MiB without self-eviction.
     const uint64_t total_sec = wqa_sec32 + wqb_sec32 + woa_sec32;
     if (total_sec == 0ULL) return;
@@ -1053,7 +1272,7 @@ __global__ void k3_combine_l2_prefetch_kernel(
     if (tid == 0) {
         const uint64_t exp = d_seq_state[1];
         s_expected = exp;
-        // If exp == 0 (no CPU work), exit immediately. Otherwise execute wave 0 (~3.3 MiB, 2.7 us)
+        // If exp == 0 (no CPU work), exit immediately. Otherwise execute Wave 0 (~3.3 MiB, 2.7 us)
         // concurrently with Block 0..n_comb-1 PCIe BF16 combine (~5 us) even on cpu_early layers!
         s_stop = (exp == 0ULL) ? 1 : 0;
     }
@@ -1095,6 +1314,164 @@ __global__ void k3_combine_l2_prefetch_kernel(
 
     if (d_l2_sink_u32 && acc == 0xDEADBEEFu && tid == 0) {
         atomicXor(d_l2_sink_u32, acc);
+    }
+}
+
+// Single-Launch Fused Pre-Attention mHC Pre-Gate Cold-Expert Predictor (96 CTAs = 1 wave!):
+// Fuses GEMV + Top-8 + PCIe Mailbox publish into ONE CUDA kernel (eliminates 40 launches & 6us drains!).
+template <int MT>
+__launch_bounds__(128, 4)
+__global__ void k3_mhc_pregate_fused_top8_kernel(
+    const __nv_bfloat16* __restrict__ d_x_pre,       // [T, 5120]
+    const __nv_bfloat16* __restrict__ d_router_w,    // [384, 5120]
+    const float* __restrict__ d_router_bias,         // [384] optional
+    const int32_t* __restrict__ d_hot_slot_map,      // [384] >=0 GPU-hot, <0 CPU-cold
+    float* __restrict__ d_scores_f32,                // [384]
+    uint32_t* __restrict__ d_pregate_seq_u32,        // [1]
+    uint32_t* __restrict__ mb_abort_pad_u32,         // [8]
+    uint32_t* __restrict__ arrive_counter,           // [1]
+    int32_t layer_id
+) {
+    constexpr int E_PER_CTA = 4; // 96 CTAs * 4 = 384 exact!
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int e_base = static_cast<int>(blockIdx.x) * E_PER_CTA;
+
+    uint64_t ef_pol = 0ULL;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(ef_pol));
+
+    __shared__ float s_warp_dot[4][MT];
+
+    #pragma unroll 1
+    for (int de = 0; de < E_PER_CTA; ++de) {
+        const int e = e_base + de;
+        if (__ldg(&d_hot_slot_map[e]) >= 0) {
+            if (tid == 0) d_scores_f32[e] = -1.0e30f;
+            continue;
+        }
+        float acc[MT];
+        #pragma unroll
+        for (int t = 0; t < MT; ++t) acc[t] = 0.0f;
+
+        const uint4* w_row = reinterpret_cast<const uint4*>(d_router_w + static_cast<size_t>(e) * DS41_HIDDEN_SIZE);
+        #pragma unroll 1
+        for (int i = tid; i < (DS41_HIDDEN_SIZE >> 3); i += 128) {
+            uint4 wv;
+            asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                         : "=r"(wv.x), "=r"(wv.y), "=r"(wv.z), "=r"(wv.w)
+                         : "l"(w_row + i), "l"(ef_pol));
+            const float2 fw0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.x));
+            const float2 fw1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.y));
+            const float2 fw2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.z));
+            const float2 fw3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.w));
+            #pragma unroll
+            for (int t = 0; t < MT; ++t) {
+                const uint4* x_row = reinterpret_cast<const uint4*>(d_x_pre + static_cast<size_t>(t) * DS41_HIDDEN_SIZE);
+                const uint4 xv = __ldg(x_row + i);
+                const float2 fx0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.x));
+                const float2 fx1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.y));
+                const float2 fx2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.z));
+                const float2 fx3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.w));
+                acc[t] = fmaf(fx0.x, fw0.x, fmaf(fx0.y, fw0.y, acc[t]));
+                acc[t] = fmaf(fx1.x, fw1.x, fmaf(fx1.y, fw1.y, acc[t]));
+                acc[t] = fmaf(fx2.x, fw2.x, fmaf(fx2.y, fw2.y, acc[t]));
+                acc[t] = fmaf(fx3.x, fw3.x, fmaf(fx3.y, fw3.y, acc[t]));
+            }
+        }
+
+        #pragma unroll
+        for (int t = 0; t < MT; ++t) {
+            float v = acc[t];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+            if (lane == 0) s_warp_dot[warp][t] = v;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float best_t = -1.0e30f;
+            #pragma unroll
+            for (int t = 0; t < MT; ++t) {
+                float s = s_warp_dot[0][t] + s_warp_dot[1][t] + s_warp_dot[2][t] + s_warp_dot[3][t];
+                if (s > best_t) best_t = s;
+            }
+            if (d_router_bias != nullptr) {
+                const float sp = fmaxf(best_t, 0.0f) + log1pf(expf(-fabsf(best_t)));
+                d_scores_f32[e] = sqrtf(sp) + __ldg(&d_router_bias[e]);
+            } else {
+                d_scores_f32[e] = best_t;
+            }
+        }
+        __syncthreads();
+    }
+
+    __shared__ uint32_t s_is_last;
+    __threadfence();
+    if (tid == 0) {
+        uint32_t prev = atomicAdd(arrive_counter, 1u);
+        if (prev == gridDim.x - 1u) {
+            *arrive_counter = 0u;
+            s_is_last = 1u;
+        } else {
+            s_is_last = 0u;
+        }
+    }
+    __syncthreads();
+    if (!s_is_last || warp != 0) return;
+
+    float sc[12];
+    int id[12];
+    #pragma unroll
+    for (int j = 0; j < 12; ++j) {
+        const int idx = lane + j * 32;
+        id[j] = idx;
+        sc[j] = k3_ld_global_cg_f32(d_scores_f32 + idx);
+    }
+
+    uint16_t top8[8];
+    uint32_t found = 0u;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        float lmax = -1.0e30f;
+        int lid = -1;
+        int lpos = -1;
+        #pragma unroll
+        for (int j = 0; j < 12; ++j) {
+            if (sc[j] > lmax) { lmax = sc[j]; lid = id[j]; lpos = j; }
+        }
+        float gmax = lmax;
+        int gid = lid;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xFFFFFFFFu, gmax, off);
+            const int oi = __shfl_xor_sync(0xFFFFFFFFu, gid, off);
+            if (ov > gmax || (ov == gmax && oi < gid)) { gmax = ov; gid = oi; }
+        }
+        if (gid >= 0 && gmax > -1.0e29f) {
+            if (lane == 0) { top8[found] = static_cast<uint16_t>(gid); found += 1u; }
+            if (lid == gid && lpos >= 0) sc[lpos] = -1.0e30f;
+        } else if (lane == 0) {
+            top8[k] = 0u;
+        }
+    }
+
+    if (lane == 0 && found > 0u) {
+        #pragma unroll
+        for (uint32_t k = 0; k < 8u; ++k) {
+            if (k >= found) top8[k] = 0u;
+        }
+        const uint4 p0 = make_uint4(
+            static_cast<uint32_t>(top8[0]) | (static_cast<uint32_t>(top8[1]) << 16),
+            static_cast<uint32_t>(top8[2]) | (static_cast<uint32_t>(top8[3]) << 16),
+            static_cast<uint32_t>(top8[4]) | (static_cast<uint32_t>(top8[5]) << 16),
+            static_cast<uint32_t>(top8[6]) | (static_cast<uint32_t>(top8[7]) << 16)
+        );
+        const uint2 p1 = make_uint2(static_cast<uint32_t>(layer_id), found);
+        *reinterpret_cast<uint4*>(&mb_abort_pad_u32[0]) = p0;
+        *reinterpret_cast<uint2*>(&mb_abort_pad_u32[4]) = p1;
+        const uint32_t next_seq = (*d_pregate_seq_u32) + 1u;
+        *d_pregate_seq_u32 = next_seq;
+        k3_st_rel_sys_u32(&mb_abort_pad_u32[7], next_seq);
     }
 }
 
@@ -1320,6 +1697,47 @@ ds41_status_t ds41_k3_combine_l2_prefetch_sm120(
         H,
         timeout_ns
     );
+    return (cudaGetLastError() == cudaSuccess) ? DS41_OK : DS41_ERR_CUDA;
+}
+
+ds41_status_t ds41_k3_mhc_pregate_hint_fused_sm120(
+    const uint16_t* d_x_pre_bf16,
+    const uint16_t* d_router_w_bf16,
+    const float*    d_router_bias_f32,
+    const int32_t*  d_hot_slot_map,
+    float*          d_scores_f32,
+    uint32_t*       d_pregate_seq_u32,
+    uint32_t*       mb_abort_pad_u32,
+    uint32_t*       d_arrive_counter,
+    int32_t         layer_id,
+    int32_t         T,
+    void*           cuda_stream
+) {
+    if (!d_x_pre_bf16 || !d_router_w_bf16 || !d_hot_slot_map || !d_scores_f32 ||
+        !d_pregate_seq_u32 || !mb_abort_pad_u32 || T <= 0) {
+        return DS41_ERR_INVALID_ARG;
+    }
+    if (!d_arrive_counter) {
+        return ds41_k3_mhc_pregate_hint_sm120(
+            d_x_pre_bf16, d_router_w_bf16, d_router_bias_f32, d_hot_slot_map,
+            d_scores_f32, d_pregate_seq_u32, mb_abort_pad_u32, layer_id, T, cuda_stream
+        );
+    }
+    cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
+    const auto* x = reinterpret_cast<const __nv_bfloat16*>(d_x_pre_bf16);
+    const auto* w = reinterpret_cast<const __nv_bfloat16*>(d_router_w_bf16);
+    const int mt = (T > 8) ? 8 : T;
+    constexpr int kPregateCtas = DS41_NUM_EXPERTS / 4; // 96 CTAs = 1 single wave on 110 SMs!
+    switch (mt) {
+        case 1: k3_mhc_pregate_fused_top8_kernel<1><<<kPregateCtas, 128, 0, stream>>>(x, w, d_router_bias_f32, d_hot_slot_map, d_scores_f32, d_pregate_seq_u32, mb_abort_pad_u32, d_arrive_counter, layer_id); break;
+        case 2: k3_mhc_pregate_fused_top8_kernel<2><<<kPregateCtas, 128, 0, stream>>>(x, w, d_router_bias_f32, d_hot_slot_map, d_scores_f32, d_pregate_seq_u32, mb_abort_pad_u32, d_arrive_counter, layer_id); break;
+        case 3: k3_mhc_pregate_fused_top8_kernel<3><<<kPregateCtas, 128, 0, stream>>>(x, w, d_router_bias_f32, d_hot_slot_map, d_scores_f32, d_pregate_seq_u32, mb_abort_pad_u32, d_arrive_counter, layer_id); break;
+        case 4: k3_mhc_pregate_fused_top8_kernel<4><<<kPregateCtas, 128, 0, stream>>>(x, w, d_router_bias_f32, d_hot_slot_map, d_scores_f32, d_pregate_seq_u32, mb_abort_pad_u32, d_arrive_counter, layer_id); break;
+        case 5: k3_mhc_pregate_fused_top8_kernel<5><<<kPregateCtas, 128, 0, stream>>>(x, w, d_router_bias_f32, d_hot_slot_map, d_scores_f32, d_pregate_seq_u32, mb_abort_pad_u32, d_arrive_counter, layer_id); break;
+        case 6: k3_mhc_pregate_fused_top8_kernel<6><<<kPregateCtas, 128, 0, stream>>>(x, w, d_router_bias_f32, d_hot_slot_map, d_scores_f32, d_pregate_seq_u32, mb_abort_pad_u32, d_arrive_counter, layer_id); break;
+        case 7: k3_mhc_pregate_fused_top8_kernel<7><<<kPregateCtas, 128, 0, stream>>>(x, w, d_router_bias_f32, d_hot_slot_map, d_scores_f32, d_pregate_seq_u32, mb_abort_pad_u32, d_arrive_counter, layer_id); break;
+        default: k3_mhc_pregate_fused_top8_kernel<8><<<kPregateCtas, 128, 0, stream>>>(x, w, d_router_bias_f32, d_hot_slot_map, d_scores_f32, d_pregate_seq_u32, mb_abort_pad_u32, d_arrive_counter, layer_id); break;
+    }
     return (cudaGetLastError() == cudaSuccess) ? DS41_OK : DS41_ERR_CUDA;
 }
 

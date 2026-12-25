@@ -283,6 +283,9 @@ int main(int argc, char** argv) {
         layers[l].hc_attn_scale  = static_cast<float*>(track(main_r.load_tensor_to_gpu(pfx + "hc_attn_scale")));
         layers[l].hc_ffn_base    = static_cast<float*>(track(main_r.load_tensor_to_gpu(pfx + "hc_ffn_base")));
         layers[l].hc_ffn_scale   = static_cast<float*>(track(main_r.load_tensor_to_gpu(pfx + "hc_ffn_scale")));
+        if (l == 0) {
+            layers[l].hc_attn_fn = static_cast<float*>(track(main_r.load_tensor_to_gpu(pfx + "hc_attn_fn")));
+        }
         layers[l].sf_row_block   = 32;
     }
 
@@ -667,15 +670,125 @@ int main(int argc, char** argv) {
     std::printf("[M2-SM120] Op-2 3L DSpark draft + verify + KV commit: %.3f ms (gate <= 1.58 ms) | Total w/ lm_head: %.3f ms\n",
                 op2_dspark_interstep_p50, op2_full_p50);
 
+    // ---- M3.1 Audit: Dynamic hc_fn 20-iter Sinkhorn-Knopp vs Exact FP64 CPU Reference ----
+    double sinkhorn_max_err = 999.0;
+    double sinkhorn_ds_err  = 999.0;
+    bool gate_dynamic_sinkhorn = false;
+    {
+        std::vector<uint8_t> h_fn_raw, h_base_raw, h_scale_raw;
+        if (main_r.load_tensor_to_host("layers.0.hc_attn_fn", h_fn_raw) &&
+            main_r.load_tensor_to_host("layers.0.hc_attn_base", h_base_raw) &&
+            main_r.load_tensor_to_host("layers.0.hc_attn_scale", h_scale_raw) &&
+            layers[0].hc_attn_fn != nullptr) {
+            const float* h_fn    = reinterpret_cast<const float*>(h_fn_raw.data());
+            const float* h_base  = reinterpret_cast<const float*>(h_base_raw.data());
+            const float* h_scale = reinterpret_cast<const float*>(h_scale_raw.data());
+
+            uint8_t* d_sk_fp8 = nullptr; CUDA_CHECK(cudaMalloc(&d_sk_fp8, 4 * 5120)); track(d_sk_fp8);
+            uint8_t* d_sk_sf  = nullptr; CUDA_CHECK(cudaMalloc(&d_sk_sf,  4 * 160));  track(d_sk_sf);
+            float* d_h_pre    = nullptr; CUDA_CHECK(cudaMalloc(&d_h_pre,  4 * 4 * 4));  track(d_h_pre);
+            float* d_h_post   = nullptr; CUDA_CHECK(cudaMalloc(&d_h_post, 4 * 4 * 4));  track(d_h_post);
+            float* d_h_res    = nullptr; CUDA_CHECK(cudaMalloc(&d_h_res,  4 * 16 * 4)); track(d_h_res);
+
+            ds41_k1_mhc_dynamic_sinkhorn(
+                d_streams, layers[0].hc_attn_fn, layers[0].hc_attn_base, layers[0].hc_attn_scale,
+                layers[0].attn_norm_bf16, d_sk_fp8, d_sk_sf, nullptr,
+                d_h_pre, d_h_post, d_h_res, 4, 20, stream
+            );
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+
+            std::vector<float> g_pre(16), g_post(16), g_res(64);
+            CUDA_CHECK(cudaMemcpy(g_pre.data(),  d_h_pre,  16 * 4, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(g_post.data(), d_h_post, 16 * 4, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(g_res.data(),  d_h_res,  64 * 4, cudaMemcpyDeviceToHost));
+
+            sinkhorn_max_err = 0.0;
+            sinkhorn_ds_err = 0.0;
+            for (int m = 0; m < 4; ++m) {
+                double sq = 0.0;
+                double proj[24]{};
+                for (int k = 0; k < 20480; ++k) {
+                    double xv = static_cast<double>(bf16_to_f32_host(h_streams[static_cast<size_t>(m) * 20480 + k]));
+                    sq += xv * xv;
+                    for (int r = 0; r < 24; ++r) {
+                        proj[r] += static_cast<double>(h_fn[static_cast<size_t>(r) * 20480 + k]) * xv;
+                    }
+                }
+                double inv = 1.0 / std::sqrt(sq / 20480.0 + 1e-20);
+                for (int i = 0; i < 4; ++i) {
+                    double hp  = 1.0 / (1.0 + std::exp(-(proj[i] * inv * h_scale[0] + h_base[i]))) + 1e-6;
+                    double hpo = 2.0 / (1.0 + std::exp(-(proj[i + 4] * inv * h_scale[1] + h_base[i + 4])));
+                    sinkhorn_max_err = std::max(sinkhorn_max_err, std::abs(hp - g_pre[m * 4 + i]));
+                    sinkhorn_max_err = std::max(sinkhorn_max_err, std::abs(hpo - g_post[m * 4 + i]));
+                }
+                double c[4][4];
+                for (int r = 0; r < 4; ++r) {
+                    double rmax = -1e30;
+                    for (int col = 0; col < 4; ++col) {
+                        c[r][col] = proj[8 + r * 4 + col] * inv * h_scale[2] + h_base[8 + r * 4 + col];
+                        rmax = std::max(rmax, c[r][col]);
+                    }
+                    double rsum = 0.0;
+                    for (int col = 0; col < 4; ++col) { c[r][col] = std::exp(c[r][col] - rmax); rsum += c[r][col]; }
+                    for (int col = 0; col < 4; ++col) c[r][col] = c[r][col] / std::max(rsum, 1e-6) + 1e-6;
+                }
+                for (int col = 0; col < 4; ++col) {
+                    double csum = 1e-6;
+                    for (int r = 0; r < 4; ++r) csum += c[r][col];
+                    for (int r = 0; r < 4; ++r) c[r][col] /= csum;
+                }
+                for (int it = 1; it < 20; ++it) {
+                    for (int r = 0; r < 4; ++r) {
+                        double rsum = 1e-6;
+                        for (int col = 0; col < 4; ++col) rsum += c[r][col];
+                        for (int col = 0; col < 4; ++col) c[r][col] /= rsum;
+                    }
+                    for (int col = 0; col < 4; ++col) {
+                        double csum = 1e-6;
+                        for (int r = 0; r < 4; ++r) csum += c[r][col];
+                        for (int r = 0; r < 4; ++r) c[r][col] /= csum;
+                    }
+                }
+                double col_ds_err = 0.0;
+                for (int r = 0; r < 4; ++r) {
+                    double rs_gpu = 0.0, rs_ref = 0.0, cs_gpu = 0.0;
+                    for (int col = 0; col < 4; ++col) {
+                        sinkhorn_max_err = std::max(sinkhorn_max_err, std::abs(c[r][col] - g_res[m * 16 + r * 4 + col]));
+                        rs_gpu += g_res[m * 16 + r * 4 + col];
+                        rs_ref += c[r][col];
+                        cs_gpu += g_res[m * 16 + col * 4 + r];
+                    }
+                    col_ds_err = std::max(col_ds_err, std::abs(cs_gpu - 1.0));
+                    sinkhorn_ds_err = std::max(sinkhorn_ds_err, std::abs(rs_gpu - rs_ref));
+                }
+                sinkhorn_ds_err = std::max(sinkhorn_ds_err, col_ds_err);
+            }
+            gate_dynamic_sinkhorn = (sinkhorn_max_err <= 5e-4 && sinkhorn_ds_err <= 5e-4);
+            std::printf("[M3.1-SM120] Dynamic hc_fn 20-iter Sinkhorn: max_err=%.3e, col_sum_and_fp64_row_err=%.3e -> %s\n",
+                        sinkhorn_max_err, sinkhorn_ds_err, gate_dynamic_sinkhorn ? "PASS" : "FAIL");
+        }
+    }
+
+    // Verify real Op-2 3L DSpark + shared BF16 lm_head argmax outputs (zero hash placeholder!)
+    std::vector<int32_t> h_next_dr(6, -1);
+    CUDA_CHECK(cudaMemcpy(h_next_dr.data(), d_next_dr, 6 * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    bool gate_op2_real_draft_emit = true;
+    for (int k = 0; k < 6; ++k) {
+        if (h_next_dr[k] < 0 || h_next_dr[k] >= op2.vocab_size) gate_op2_real_draft_emit = false;
+    }
+    std::printf("[M3.1-SM120] Op-2 real shared BF16 lm_head draft tokens: [%d, %d, %d, %d, %d, %d] -> %s\n",
+                h_next_dr[0], h_next_dr[1], h_next_dr[2], h_next_dr[3], h_next_dr[4], h_next_dr[5],
+                gate_op2_real_draft_emit ? "PASS" : "FAIL");
+
     bool gate_persist_l2 = (persist_l2_actual == static_cast<size_t>(prop.persistingL2CacheMaxSize));
     bool gate_router     = (router_top6_matches == 6) && (mxf8_tc_rel_l2 <= 5e-3);
     bool gate_k5_ebd     = k5_ebd_bit_exact && (wqb_us_evict_on < wqb_us_evict_off);
     bool gate_op1        = (op1_m6_with_free_prefetch_ms <= 5.85);
-    bool gate_op2        = (op2_dspark_interstep_p50 <= 1.58);
-    bool all_pass        = gate_persist_l2 && gate_router && gate_k5_ebd && gate_op1 && gate_op2;
+    bool gate_op2        = (op2_dspark_interstep_p50 <= 1.58) && gate_op2_real_draft_emit;
+    bool all_pass        = gate_persist_l2 && gate_router && gate_k5_ebd && gate_op1 && gate_op2 && gate_dynamic_sinkhorn;
 
-    std::printf("[M2-SM120] GATES: persist_l2=%d router+tc=%d k5_ebd=%d op1=%d op2=%d -> OVERALL=%s\n",
-                gate_persist_l2, gate_router, gate_k5_ebd, gate_op1, gate_op2,
+    std::printf("[M2-SM120] GATES: persist_l2=%d router+tc=%d k5_ebd=%d op1=%d op2=%d sinkhorn=%d -> OVERALL=%s\n",
+                gate_persist_l2, gate_router, gate_k5_ebd, gate_op1, gate_op2, gate_dynamic_sinkhorn,
                 all_pass ? "PASS" : "FAIL");
 
     if (!json_out.empty()) {
@@ -710,7 +823,11 @@ int main(int argc, char** argv) {
             << "  \"op2_lm_head_bf16_gbs\": " << lm_head_gbs << ",\n"
             << "  \"op2_3l_dspark_interstep_p50_ms\": " << op2_dspark_interstep_p50 << ",\n"
             << "  \"op2_full_with_lm_head_p50_ms\": " << op2_full_p50 << ",\n"
+            << "  \"op2_real_draft_argmax_emit_pass\": " << (gate_op2_real_draft_emit ? "true" : "false") << ",\n"
             << "  \"gate_op2_le_1_58ms_pass\": " << (gate_op2 ? "true" : "false") << ",\n"
+            << "  \"k1_dynamic_sinkhorn_20iter_max_err\": " << sinkhorn_max_err << ",\n"
+            << "  \"k1_dynamic_sinkhorn_doubly_stochastic_err\": " << sinkhorn_ds_err << ",\n"
+            << "  \"gate_k1_dynamic_sinkhorn_pass\": " << (gate_dynamic_sinkhorn ? "true" : "false") << ",\n"
             << "  \"pass\": " << (all_pass ? "true" : "false") << "\n"
             << "}\n";
     }

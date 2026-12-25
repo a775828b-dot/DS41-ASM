@@ -224,6 +224,42 @@ ds41_status_t ds41_k2_indexer_prefill_causal_top512(
     void* cuda_stream
 );
 
+/* Required byte size for caller-owned CoreStorage/device workspace of ds41_k2_indexer_paged_top512. */
+uint64_t ds41_k2_indexer_paged_ws_bytes(void);
+
+/* Native SM120a Paged MXFP4 Streaming Exact Top-512 Indexer (M3.1 E2E Production Path):
+ * Drop-in CUDA-Graph-safe replacement for b12x DSAFusedIndexerKernel across decode,
+ * prefill/incremental, L24/28/32/36 Reindex, and L20 hierarchical block-8 candidate publication.
+ * Paged index_k_cache layout: [num_pages, page_size * 68] uint8
+ *   -> [page_size, 64] packed E2M1 bytes followed by [page_size, 4] UE8M0 scale bytes. */
+ds41_status_t ds41_k2_indexer_paged_top512(
+    const uint8_t*  d_q_fp4,          /* [Q, 32, 64] uint8 packed E2M1 */
+    const uint8_t*  d_q_sf,           /* [Q, 32, 4]  uint8 UE8M0 */
+    const void*     d_w_head,         /* [Q, 32]     BF16 (w_is_bf16=1) or FP32 (w_is_bf16=0) */
+    int32_t         w_is_bf16,
+    const uint8_t*  d_k_cache_pages,  /* [num_pages, page_stride_bytes] uint8 */
+    int64_t         page_stride_bytes,/* page_size * 68 (4352 for ps=64, 8704 for ps=128) */
+    int32_t         page_size,        /* 64 (L2/8/14 c=2) or 128 (L20 c=1) */
+    const int32_t*  d_page_table,     /* [pt_rows, max_pages] int32 */
+    int32_t         pt_rows,
+    int32_t         pt_stride0,       /* stride(0) of page_table (0 = broadcast single row) */
+    int32_t         max_pages,
+    const int32_t*  d_request_ids,    /* optional [Q] int32 request index into page_table */
+    const int32_t*  d_cache_lengths,  /* [Q] int32 exact per-query causal KV key count */
+    const int32_t*  d_active_width,   /* optional [1] int32 active max width */
+    const int32_t*  d_cand_in,        /* optional [Q, max_cand] int32 (L24/28/32/36 Reindex) */
+    const int32_t*  d_cand_in_len,    /* optional [Q] int32 */
+    int32_t         max_cand_in,
+    int32_t*        d_top512_out,     /* [Q, 512] int32 exact Top-512 (-1 padded if len < 512) */
+    int32_t*        d_cand_out,       /* optional [Q, max_cand_out] int32 (L20 top-2048 blocks * 8) */
+    int32_t*        d_cand_out_len,   /* optional [Q] int32 */
+    int32_t         max_cand_out,
+    void*           d_ws_bytes,       /* caller-owned zero-init CoreStorage workspace (>= ws_bytes) */
+    uint64_t        ws_bytes,
+    int32_t         Q,
+    void*           cuda_stream
+);
+
 // ============================================================================
 // 3. Dual-Optane 4-Ring io_uring READ_FIXED + 5.72 GiB RAM Scale Engram Prefetcher
 // ============================================================================
@@ -547,7 +583,27 @@ void ds41_zen4_worker_moe_s2b(
 // 6. M2 Op-1/Op-2: SM120a Persistent L2 Fused Kernels & Decode Megakernel
 // ============================================================================
 
-/* K1: Fused 4-stream mHC combine + RMSNorm (eps=1e-20) + MXFP8 quantize + pre-gate probe */
+/* K1: Fused 4-stream dynamic mHC (hc_fn [24, 20480] + 20-iter Sinkhorn-Knopp) + RMSNorm (eps=1e-20)
+ *     + MXFP8 quantize + optional H_post [M, 4] / doubly-stochastic H_res [M, 16] outputs */
+ds41_status_t ds41_k1_mhc_dynamic_sinkhorn(
+    const uint16_t* d_streams_bf16,   /* [M, 4, 5120] BF16 4-stream mHC state */
+    const float*    d_hc_fn,          /* [24, 20480] F32 dynamic projection matrix */
+    const float*    d_hc_base,        /* [24] F32 (pre[0..3], post[4..7], res[8..23]) */
+    const float*    d_hc_scale,       /* [3] F32 (alpha_pre, alpha_post, alpha_res) */
+    const uint16_t* d_norm_w_bf16,    /* [5120] BF16 RMSNorm weight */
+    uint8_t*        d_out_fp8,        /* [M, 5120] E4M3 quantized normalized input */
+    uint8_t*        d_out_sf,         /* [M, 160]  UE8M0 block-32 scales */
+    uint16_t*       d_out_bf16,       /* optional [M, 5120] BF16 normalized input */
+    float*          d_out_h_pre,      /* optional [M, 4]  F32 dynamic H_pre */
+    float*          d_out_h_post,     /* optional [M, 4]  F32 dynamic H_post */
+    float*          d_out_h_res,      /* optional [M, 16] F32 20-iter Sinkhorn doubly-stochastic 4x4 */
+    int32_t         M,
+    int32_t         sinkhorn_iters,   /* default 20 */
+    void*           cuda_stream
+);
+
+/* K1: Fused 4-stream mHC combine + RMSNorm (eps=1e-20) + MXFP8 quantize + pre-gate probe
+ *     Automatically executes full dynamic hc_fn 20-iter Sinkhorn when d_hc_fn != NULL. */
 ds41_status_t ds41_k1_mhc_norm_mxfp8_pregate(
     const uint16_t* d_streams_bf16,   /* [M, 4, 5120] BF16 4-stream mHC state */
     const float*    d_hc_fn,          /* [24, 20480] F32 (or precomputed weights [M, 4]) */
@@ -627,6 +683,37 @@ ds41_status_t ds41_k3_router_top6(
     float*          d_topk_weights,   /* [M, 6] float32 (scaled by routed_scaling_factor=1.5) */
     int32_t         M,
     float           routed_scaling_factor,
+    void*           cuda_stream
+);
+
+/* K3: CUDA-Graph-safe Fused Single-Launch Router Gate + Top-6 (uses caller-owned CoreStorage counter) */
+ds41_status_t ds41_k3_router_top6_fused(
+    const uint16_t* d_x_bf16,
+    const uint16_t* d_gate_w_bf16,
+    const float*    d_gate_bias_f32,
+    const int32_t*  d_num_valid_tokens,
+    float*          d_logits_ws,
+    float*          d_selected_logits,
+    int32_t*        d_topk_ids,
+    float*          d_topk_weights,
+    uint32_t*       d_arrive_counter,   /* [1] zero-initialized persistent CoreStorage counter */
+    int32_t         M,
+    float           routed_scaling_factor,
+    void*           cuda_stream
+);
+
+/* K3: CUDA-Graph-safe Single-Launch Fused Pre-Attention mHC Pre-Gate (caller-owned CoreStorage counter) */
+ds41_status_t ds41_k3_mhc_pregate_hint_fused_sm120(
+    const uint16_t* d_x_pre_bf16,
+    const uint16_t* d_router_w_bf16,
+    const float*    d_router_bias_f32,
+    const int32_t*  d_hot_slot_map,
+    float*          d_scores_f32,
+    uint32_t*       d_pregate_seq_u32,
+    uint32_t*       mb_abort_pad_u32,
+    uint32_t*       d_arrive_counter,   /* [1] zero-initialized persistent CoreStorage counter */
+    int32_t         layer_id,
+    int32_t         T,
     void*           cuda_stream
 );
 
