@@ -204,6 +204,33 @@ int main(int argc, char** argv) {
                     wall_ms, pcie_ms, cpu_ms, est_40l_ms, est_tok_s);
     }
 
+    // ---- Test 1b: M3.2 Step 4.4 Online Dynamic cold_counts Top-K across ALL k_gpu >= 1 Tiles ----
+    // Simulate a domain-shifted code prompt where heavy cold routes hit [200..231] (0 hits in offline [63..94]).
+    bool online_topk_pass = true;
+    for (int32_t T_chk : {512, 768, 1024, 4096}) {
+        int32_t cap = ds41_m3_default_5tile_pcie_cap(T_chk);
+        int32_t shifted_counts[DS41_NUM_EXPERTS]{};
+        for (int e = 200; e < 232; ++e) {
+            shifted_counts[e] = 90 + (231 - e); // Heavy code cold experts (>= Me* = 48.46)
+        }
+        for (int e = 232; e < 360; ++e) {
+            shifted_counts[e] = 8;              // Sparse cold tail (< Me*)
+        }
+        ds41_dualbus_split_plan_t bplan{};
+        ds41_dualbus_plan_layer_split_bounded(shifted_counts, is_hot, cap, 0.0, &bplan);
+        int32_t want_heavy = std::min<int32_t>(cap, 32);
+        if (bplan.num_pcie_cold_experts < want_heavy || bplan.num_pcie_cold_experts > cap) {
+            online_topk_pass = false;
+        }
+        for (int i = 0; i < want_heavy; ++i) {
+            if (bplan.pcie_cold_eids[i] != 200 + i) {
+                online_topk_pass = false;
+            }
+        }
+    }
+    std::printf("[M3-DB] Test 1b: Online dynamic cold_counts Top-K (k_gpu=1..4 shifted domain): %s\n",
+                online_topk_pass ? "PASS" : "FAIL");
+
     // ---- Test 2: Zero-Blocking W-TinyLFU (ds=4) Swapper (hot_slot_vmm_evictions == 0) ----
     ds41_wtinylfu_swapper_t* sw = nullptr;
     ds41_wtinylfu_create(DS41_NUM_LAYERS, 63, 4, &sw);
@@ -309,9 +336,9 @@ int main(int argc, char** argv) {
     bool mem_ok = (mem_after.hugepages_total == 0 && swap_delta_kb == 0 &&
                    dstats.total_pinned_bytes <= DS41_MAX_PINNED_HOST_BYTES);
 
-    bool all_pass = plan_ttft_mono && plan_toks_mono && wtinylfu_pass && ebd_pass && mem_ok;
-    std::printf("[M3-DB] GATES: ttft_mono=%d toks_mono=%d wtinylfu=%d ebd_sha256=%d mem=%d -> OVERALL=%s\n",
-                plan_ttft_mono, plan_toks_mono, wtinylfu_pass, ebd_pass, mem_ok,
+    bool all_pass = plan_ttft_mono && plan_toks_mono && online_topk_pass && wtinylfu_pass && ebd_pass && mem_ok;
+    std::printf("[M3-DB] GATES: ttft_mono=%d toks_mono=%d online_topk=%d wtinylfu=%d ebd_sha256=%d mem=%d -> OVERALL=%s\n",
+                plan_ttft_mono, plan_toks_mono, online_topk_pass, wtinylfu_pass, ebd_pass, mem_ok,
                 all_pass ? "PASS" : "FAIL");
 
     if (!json_out.empty()) {

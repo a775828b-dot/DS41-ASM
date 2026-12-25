@@ -23,6 +23,11 @@ constexpr int32_t kFineBuckets[DS41_M3_FINE_BUCKET_COUNT] = {
     256, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192
 };
 
+// M3.2 Step 4.4 Canonical 5-Tile all-40-layer Stage-DMA slot caps (all k_gpu >= 1 ranked by online Top-K):
+constexpr int32_t kDefault5TilePcieCaps[DS41_M3_FINE_BUCKET_COUNT] = {
+    0, 16, 24, 32, 64, 64, 96, 128, 128, 160
+};
+
 // Simple 4-bit Count-Min Sketch (4 hash functions x 256 counters) + Doorkeeper per layer
 struct LayerTinyLfu {
     int32_t hot_slots{63};
@@ -110,6 +115,14 @@ int32_t ds41_m3_select_fine_bucket(int32_t n_tokens) {
         if (n_tokens <= kFineBuckets[i]) return kFineBuckets[i];
     }
     return kFineBuckets[DS41_M3_FINE_BUCKET_COUNT - 1];
+}
+
+int32_t ds41_m3_default_5tile_pcie_cap(int32_t n_tokens) {
+    const int32_t b = ds41_m3_select_fine_bucket(n_tokens);
+    for (int i = 0; i < DS41_M3_FINE_BUCKET_COUNT; ++i) {
+        if (kFineBuckets[i] == b) return kDefault5TilePcieCaps[i];
+    }
+    return kDefault5TilePcieCaps[DS41_M3_FINE_BUCKET_COUNT - 1];
 }
 
 ds41_status_t ds41_m3_plan_all40l_dualbus(

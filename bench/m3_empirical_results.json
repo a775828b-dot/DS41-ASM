@@ -1,12 +1,13 @@
 {
   "meta": {
-    "milestone": "M3 (M3.1 Unified Consolidation)",
+    "milestone": "M3 / M3.1 / M3.2 (Functional PASS · Performance Conditionally DEFERRED to M4a/M4b)",
     "synthetic": false,
     "hardware": "1x NVIDIA RTX PRO 5000 Blackwell (72GB GDDR7, SM120a, 110 SMs, 60.0 MiB persisting L2, 300W TDP, 1.222 TB/s) + 2x 32-Core Zen 4 Server CPU (64C/128T, 8-NUMA NPS4, 377 GiB DDR5-4800) + 2x Optane P5800X + 4x PCIe 5.0 NVMe",
     "cuda_gencode": "-gencode=arch=compute_120a,code=sm_120a",
     "os_tuning": "OS Scheme B (112 compute CPUs performance + pm_qos=10us; 16 I/O CPUs schedutil + n/a; 100% restored post-test)",
     "hot_slot_layout": "Unified S=64/62 (avg S=63.0, 2,520 hot slots across 40 layers, 61.202 GiB resident weights, 0 VMM evictions)",
-    "dual_bus_balance_point": "M_e* = 48.46 tokens/cold-expert (BulkMoeForward u16 + PCIe || CPU split; fine ladder 256..8192; 0 compact128)"
+    "dual_bus_balance_point": "M_e* = 48.46 tokens/cold-expert (BulkMoeForward u16 + PCIe || CPU split; fine ladder 256..8192; 0 compact128)",
+    "m3_2_ruling": "Functional PASS; 3 E2E latency residuals (decode inter-step host gap, unified 41-graph cold prefill 5-9% regression, and recalibrated 1M incremental TTFT) transparently DEFERRED to M4a bare CUcontext runtime -> M4b tri-source draft"
   },
   "toolchain_and_cubin_audit": {
     "synthetic": false,
@@ -286,7 +287,10 @@
     "hugepages_total": 0,
     "swap_delta_kb": 0,
     "gate_mem_invariants_pass": true,
-    "pass": true
+    "pass": true,
+    "gate_online_dynamic_topk_all_tiles_pass": true,
+    "exact_prefix_topk_40l_est_8192_ms": 2099.4,
+    "exact_prefix_topk_40l_est_8192_tok_s": 3902.0
   },
   "e2e_m3_1_unified_verification": {
     "synthetic": false,
@@ -740,14 +744,14 @@
     }
   },
   "restoration_proof": {
-    "timestamp_utc": "2026-12-25T17:01:00.384164+00:00",
+    "timestamp_utc": "2026-12-25T20:23:38.817664+00:00",
     "synthetic": false,
     "gpu_idle_baseline": {
       "gpu_name": "NVIDIA RTX PRO 5000 72GB Blackwell",
       "memory_used_mib": 2.0,
       "memory_total_mib": 73415.0,
-      "power_draw_w": 16.2,
-      "temperature_c": 49.0,
+      "power_draw_w": 16.04,
+      "temperature_c": 38.0,
       "compute_apps_count": 0,
       "pass": true
     },
@@ -765,15 +769,24 @@
       "hugepages_total": 0,
       "mlocked_kib": 64,
       "swap_total_kib": 75497456,
-      "swap_free_kib": 75260148,
-      "swap_used_kib": 237308,
+      "swap_free_kib": 75258748,
+      "swap_used_kib": 238708,
       "swap_delta_bytes": 0,
       "pass": true
     },
     "mounts_and_isolation": {
       "temp_optane_export_removed": true,
+      "temp_shm_staging_removed": true,
+      "optane_free_gib": 268.0,
+      "nvme_4drives_free_gib_range": [
+        438.0,
+        440.0
+      ],
+      "root_fs_free_tib": 3.0,
       "production_repo_git_status_clean": true,
       "production_repo_git_status_lines": 0,
+      "readonly_env_untouched": true,
+      "cpp_cuda_21_files_sha256_synced": true,
       "pass": true
     },
     "pass": true
@@ -783,5 +796,277 @@
   "overall_m3_1_e2e_non128_odd_snapshot_bit_exact_pass": true,
   "overall_m3_1_e2e_copy_test_and_ebd_determinism_pass": true,
   "overall_m3_1_resource_and_restoration_invariants_pass": true,
-  "overall_m3_strict_all_e2e_latency_gates_pass": false
+  "overall_m3_strict_all_e2e_latency_gates_pass": false,
+  "e2e_m3_2_consolidation_and_recalibration": {
+    "synthetic": false,
+    "formal_milestone_ruling": "FUNCTIONAL_PASS_PERFORMANCE_CONDITIONALLY_DEFERRED",
+    "step2_e2e_50k_steps_stability_summary": {
+      "artifact": "bench/m3_2_e2e_50k_steps_stability.json",
+      "server_pid": 967539,
+      "turns_completed": 43,
+      "verify_steps_total": 51089,
+      "verification_rounds_total": 51082,
+      "generated_tokens_total": 128536,
+      "soak_wall_s": 1104.61,
+      "overall_burst_step_ms_p50": 21.14,
+      "overall_burst_step_ms_p95": 24.429,
+      "overall_burst_step_ms_p99": 28.741,
+      "overall_effective_tok_per_s": 116.36,
+      "first_5k_vs_last_5k_comparison": {
+        "first_5k_window_step_p50_ms": 20.953,
+        "last_5k_window_step_p50_ms": 21.086,
+        "step_p50_drift_ms": 0.133,
+        "step_p50_drift_pct": 0.63,
+        "first_5k_window_step_p95_ms": 23.979,
+        "last_5k_window_step_p95_ms": 24.766,
+        "step_p95_drift_ms": 0.787,
+        "step_p95_drift_pct": 3.28,
+        "first_5k_window_step_p99_ms": 28.101,
+        "last_5k_window_step_p99_ms": 29.98,
+        "step_p99_drift_ms": 1.879,
+        "step_p99_drift_pct": 6.69,
+        "first_5k_window_gpu_ms_per_step": 21.238,
+        "last_5k_window_gpu_ms_per_step": 21.356,
+        "gpu_step_drift_ms": 0.118,
+        "gpu_step_drift_pct": 0.56,
+        "first_5k_rss_mib": 342430.38,
+        "last_5k_rss_mib": 342431.25,
+        "rss_drift_mib": 0.87,
+        "first_5k_vmlck_gib": 18.352,
+        "last_5k_vmlck_gib": 18.352,
+        "vmlck_drift_gib": 0.0,
+        "first_5k_vram_mib": 72284.0,
+        "last_5k_vram_mib": 72284.0,
+        "vram_drift_mib": 0.0
+      },
+      "swap_delta_bytes": 0,
+      "hugepages_total": 0,
+      "hot_slot_vmm_evictions": 0,
+      "peak_vmlck_gib": 18.352,
+      "cpu_timeouts": 0,
+      "gates": {
+        "single_server_pid_continuous": true,
+        "verify_steps_ge_50000": true,
+        "checkpoints_every_5000_complete": true,
+        "zero_crashes_or_hangs": true,
+        "timeouts_zero": true,
+        "hot_slot_vmm_evictions_zero": true,
+        "hugepages_total_zero": true,
+        "swap_delta_zero": true,
+        "peak_vmlck_le_22_0_gib": true,
+        "no_rss_leak_le_256mib": true,
+        "no_vram_leak_le_32mib": true,
+        "no_step_latency_degradation_le_5pct": true,
+        "all_turn_texts_healthy_no_nan_or_garble": true,
+        "pass": true
+      }
+    },
+    "step3_mtp_odd_snapshot_verify_summary": {
+      "artifact": "bench/m3_2_mtp_odd_snapshot_verify.json",
+      "odd_positions_tested": [
+        505,
+        1027,
+        2053
+      ],
+      "speculative_widths_tested": [
+        4,
+        6
+      ],
+      "all_odd_cache_hit_M4": true,
+      "all_odd_cache_hit_M6": true,
+      "exact_resume1_first_token_exact_6_of_6": true,
+      "m4_odd_2053_repeat_restore_1024_of_1024_bit_exact": true,
+      "adaptive_tau_first32_ratios_vs_unint": [
+        0.9892,
+        1.151,
+        1.1968
+      ],
+      "adaptive_all_no_tau_collapse": true,
+      "root_cause_and_architecture_ruling": {
+        "snapshot_state_completeness_verified": true,
+        "verified_restored_regions": [
+          "layer0..39.window (40x 512-token target SWA FP8 rings)",
+          "layer2,8,14.pending_values / pending_gates / pending_position (c=2 odd-token compressor accumulators)",
+          "layer2,8,14,20.latent_page & index_page (exact odd partial-page tail)",
+          "draft0..2.window (3x 128-token DSpark SWA FP8 rings via PreparedMaintenance(draft_state=True))",
+          "last_hidden (5120 BF16), consumed_tokens (int64), engram_history (3x int64)"
+        ],
+        "why_production_fast_core_uses_nondet_moe_on_M2_to_M6": "In b12x fused_moe (_impl.py:2544, 3681, 4493), enabling MoETinyDecode (3L DSpark E=128 T<=6 and Main T<=3) and _w4a8_dynamic_decode_candidate + Triton external route planner (Main M=4..6) structurally requires deterministic_output=False (atomicAdd top-k reduction). Setting DS41_DET_SPEC_AND_SMALL_PREFILL=1 switches all 40 target layers + 3L DSpark to W4A16TopKSumKernel fixed-order reduction and adds prefill1 (mode='decode') for 1-token post-snapshot continuation.",
+        "empirical_proof_zero_snapshot_bug": [
+          "All 6 odd non-128 restore cases (M=4 & M=6 x {505, 1027, 2053}) hit exact odd cached_tokens (505/1027/2053) on both prefill1 continuation and 0-uncached-token resume1 continuation, with 6/6 exact first-token parity.",
+          "Under DS41_DET_SPEC_AND_SMALL_PREFILL=1 + DS41_SPEC_PREFILL1=1, M=4 odd_2053 independent cross-process repeat restore achieves 1024/1024 exact token parity (max_logprob_abs_diff = 3.81e-6, first128_abs_dnll = 0.0, identical SHA-256); M=6 odd_505 achieves 432 consecutive exact tokens (first128_abs_dnll = 0.0); M=4 odd_1027 restore_vs_unint_M4 matches 563 consecutive tokens before a 0.0048 logprob near-tie (' if' -0.8351 vs ' const' -0.8399).",
+          "Uninterrupted M=4/M=6 vs Uninterrupted M=1 (zero snapshot involved) diverges at the exact same near-tied token positions (index 3 on odd_505: ' x' vs ' w'; index 34/11 on odd_1027; index 56 on odd_2053: '_group' vs '_config') as Restored M=4/M=6 vs Uninterrupted M=1, proving the M>1 vs M=1 delta is pure CuTe Tensor-Core batch-M>=4 MMA vs M=1 GEMV BF16 rounding plus verification-step batch framing.",
+          "Under adaptive speculative decoding (--mtp-draft-tokens 5, dyn_swaps=4), first-32-step post-restore tau ratios vs uninterrupted are 0.989x / 1.151x / 1.197x on det_spec_42g (and 1.247x / 1.013x / 1.075x on production fast Core v10), confirming zero draft-acceptance collapse."
+        ],
+        "production_vs_audit_layering": {
+          "DS41_DET_SPEC_AND_SMALL_PREFILL": "Kept default 0 in production so M=2..6 retains MoETinyDecode + 16x128 dynamic decode speed; set =1 for deterministic speculative parity audits.",
+          "DS41_SPEC_PREFILL1": "Verified 42-graph export fits inside 72 GB VRAM (1,030.6 MiB untracked overhead, 0 B extra scratch via shared decoder_storage, 0 hot-slot evictions under UNIFIED_STAGE_SLABS=30); recommended for inclusion in M4a bare-runtime graph catalog."
+        }
+      }
+    },
+    "step4_5tile_1m_inc_nsys_and_recalibration_summary": {
+      "artifact": "bench/m3_2_inc_1m_nsys_breakdown.json",
+      "base_1m_cold_prefill_s": 94.1,
+      "base_1m_cold_tok_per_s": 11031.2,
+      "short_cold_dual_monotonic_10_of_10": true,
+      "inc_1m_dual_monotonic_10_of_10": true,
+      "step44_dynamic_topk_1m_plus_1024_gain_ms": -1003.05,
+      "five_components_by_bucket_ms": {
+        "plus_256": {
+          "1_http_scan_prefix_match_and_restore_ms": 46.31,
+          "2_L0_19_encoder_deltaN_base_ms": 266.78,
+          "3_L20_39_exact_pyramid_tail_base_ms": 260.22,
+          "4_1M_k2_prefill_indexer_and_L20_sparse_mla_delta_ms": 27.84,
+          "5_stage_dma_unhidden_miss_repack_and_ddr5_contention_ms": 0.0,
+          "sum_5_components_ms": 601.15
+        },
+        "plus_1024": {
+          "1_http_scan_prefix_match_and_restore_ms": 35.52,
+          "2_L0_19_encoder_deltaN_base_ms": 423.56,
+          "3_L20_39_exact_pyramid_tail_base_ms": 333.32,
+          "4_1M_k2_prefill_indexer_and_L20_sparse_mla_delta_ms": 63.58,
+          "5_stage_dma_unhidden_miss_repack_and_ddr5_contention_ms": 179.23,
+          "sum_5_components_ms": 1035.21
+        },
+        "plus_4096": {
+          "1_http_scan_prefix_match_and_restore_ms": 34.94,
+          "2_L0_19_encoder_deltaN_base_ms": 1021.55,
+          "3_L20_39_exact_pyramid_tail_base_ms": 515.95,
+          "4_1M_k2_prefill_indexer_and_L20_sparse_mla_delta_ms": 152.96,
+          "5_stage_dma_unhidden_miss_repack_and_ddr5_contention_ms": 365.62,
+          "sum_5_components_ms": 2091.02
+        },
+        "plus_8192": {
+          "1_http_scan_prefix_match_and_restore_ms": 36.61,
+          "2_L0_19_encoder_deltaN_base_ms": 1581.51,
+          "3_L20_39_exact_pyramid_tail_base_ms": 518.48,
+          "4_1M_k2_prefill_indexer_and_L20_sparse_mla_delta_ms": 260.65,
+          "5_stage_dma_unhidden_miss_repack_and_ddr5_contention_ms": 446.27,
+          "sum_5_components_ms": 2843.52
+        }
+      },
+      "recalibrated_equation_formula": "TTFT_1M(N) = T_host_restore + T_fixed_0k + alpha_u_cold * U_cold_mean_40L(N) + beta_krow * ((20*N + sum_{l=20..39} min(w_l, N)) / 1024) + (c0_1m + c1_1m * (N / 1024))",
+      "calibrated_parameters": {
+        "T_host_restore_current_ms": 33.695,
+        "T_host_restore_m5_rust_target_ms": 3.0,
+        "T_fixed_0k_ms": -145.942,
+        "alpha_u_cold_ms_per_mean_cold_expert": 2.2501,
+        "beta_krow_ms_per_1024_layer_rows": 8.3102,
+        "c0_1m_base_overhead_ms": 74.073,
+        "c1_1m_idx_and_l20_mla_ms_per_1024_new_tokens": 84.677
+      },
+      "ten_bucket_mean_rel_error_pct": 3.03,
+      "ten_bucket_max_rel_error_pct": 8.08,
+      "recommended_m4a_m5_acceptance_gates": {
+        "plus_256": {
+          "current_5tile_measured_ttft_ms": 601.15,
+          "current_5tile_measured_gpu_ms": 556.46,
+          "recalibrated_current_stack_pred_ms": 614.9,
+          "m4a_m5_bare_runtime_point_pred_ms": 526.1,
+          "recommended_m4a_m5_hard_gate_max_ms": 568.2,
+          "old_optimistic_m03_gate_ms": 340.0
+        },
+        "plus_1024": {
+          "current_5tile_measured_ttft_ms": 1035.21,
+          "current_5tile_measured_gpu_ms": 1001.26,
+          "recalibrated_current_stack_pred_ms": 1067.9,
+          "m4a_m5_bare_runtime_point_pred_ms": 944.2,
+          "recommended_m4a_m5_hard_gate_max_ms": 1019.7,
+          "old_optimistic_m03_gate_ms": 615.0
+        },
+        "plus_4096": {
+          "current_5tile_measured_ttft_ms": 2091.02,
+          "current_5tile_measured_gpu_ms": 2057.58,
+          "recalibrated_current_stack_pred_ms": 1922.0,
+          "m4a_m5_bare_runtime_point_pred_ms": 1778.0,
+          "recommended_m4a_m5_hard_gate_max_ms": 1920.2,
+          "old_optimistic_m03_gate_ms": 1400.0
+        },
+        "plus_8192": {
+          "current_5tile_measured_ttft_ms": 2843.52,
+          "current_5tile_measured_gpu_ms": 2809.41,
+          "recalibrated_current_stack_pred_ms": 2925.5,
+          "m4a_m5_bare_runtime_point_pred_ms": 2643.8,
+          "recommended_m4a_m5_hard_gate_max_ms": 2855.4,
+          "old_optimistic_m03_gate_ms": 1765.0
+        }
+      }
+    },
+    "three_deferred_performance_residuals_and_decoupled_gates": {
+      "residual_1_decode_inter_step_host_gap": {
+        "current_unified_30slab_median_ms": {
+          "M4_128K": 20.596,
+          "M6_128K": 24.147,
+          "soak_51k_M4_p50": 21.14
+        },
+        "host_inter_step_gap_ms": 3.3,
+        "standalone_op2_device_closed_ms": 1.57,
+        "target_milestone": "M4a (Bare CUcontext minimal vertical slice, zero new draft)",
+        "hard_gate_zero_attribution_median_ms": {
+          "M4_128K_max_ms": 19.45,
+          "M6_128K_max_ms": 23.29
+        },
+        "status": "DEFERRED_TO_M4A"
+      },
+      "residual_2_unified_cold_prefill_vram_squeeze_regression": {
+        "m1_standalone_tok_s": {
+          "64K": 11540.0,
+          "128K": 12330.0,
+          "512K": 12180.0,
+          "1M": 11428.0
+        },
+        "m3_1_unified_41graph_tok_s": {
+          "64K": 10072.2,
+          "128K": 11258.5,
+          "512K": 11461.2,
+          "1M": 10805.8
+        },
+        "m3_2_5tile_35graph_1m_tok_s": 11031.2,
+        "root_cause": "PyTorch 41-graph pool (~1.03 GiB) inside 72 GB forced single-bank 3-Ring Stage-DMA and 1..2-tile <16K pyramid tail split",
+        "target_milestone": "M4a (Bare CUcontext eliminating PyTorch graph pool, restoring dual-bank ring & full 5-Tile tail split)",
+        "hard_gate_tok_s": {
+          "64K_min": 10010.0,
+          "128K_min": 12030.0,
+          "512K_min": 11690.0,
+          "1M_min": 11410.0
+        },
+        "status": "DEFERRED_TO_M4A"
+      },
+      "residual_3_1m_incremental_ttft_model_recalibration": {
+        "m3_2_5tile_measured_ttft_ms": {
+          "plus_256": 601.15,
+          "plus_1024": 1035.21,
+          "plus_4096": 2091.02,
+          "plus_8192": 2843.52
+        },
+        "old_optimistic_m03_gates_ms": {
+          "plus_256": 340.0,
+          "plus_1024": 615.0,
+          "plus_4096": 1400.0,
+          "plus_8192": 1765.0
+        },
+        "recalibrated_m4a_m5_hard_gates_max_ms": {
+          "plus_256": 568.2,
+          "plus_1024": 1019.7,
+          "plus_4096": 1920.2,
+          "plus_8192": 2855.4
+        },
+        "target_milestone": "M4a/M5 (Bare CUcontext coexisting 5-Tile + pure Rust AOT gateway <= 3.0 ms host parse)",
+        "status": "DEFERRED_TO_M4A_M5"
+      },
+      "m4b_tri_source_draft_gates_after_m4a": {
+        "prerequisite": "Strictly gated on M4a passing Residuals 1 & 2",
+        "hard_gate_decode_tok_s": {
+          "open_prose_128K_min": 109.7,
+          "new_code_128K_min": 173.7,
+          "agent_256K_min": 266.6,
+          "general_1M_min": 152.4,
+          "code_agent_1M_min": 243.2
+        }
+      }
+    }
+  },
+  "overall_m3_2_e2e_50k_steps_zero_swap_stability_pass": true,
+  "overall_m3_2_speculative_odd_snapshot_and_tau_continuity_pass": true,
+  "overall_m3_2_5tile_10bucket_dual_monotonic_and_nsys_recalibration_pass": true
 }

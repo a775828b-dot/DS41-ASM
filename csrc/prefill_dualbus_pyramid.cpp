@@ -439,10 +439,12 @@ ds41_status_t ds41_pyramid_plan_chunk(
 
 // ============================================================================
 // 2. Per-Cold-Expert Continuous PCIe || CPU Split Planner (T12 M_e* = 48.46)
+//    & M3.2 Step 4.4 Unified Online Dynamic cold_counts Top-K Tile Contract
 // ============================================================================
-ds41_status_t ds41_dualbus_plan_layer_split(
+ds41_status_t ds41_dualbus_plan_layer_split_bounded(
     const int32_t expert_token_counts[DS41_NUM_EXPERTS],
     const uint8_t is_hot_slot[DS41_NUM_EXPERTS],
+    int32_t max_pcie_cold_slots,
     double me_star_override,
     ds41_dualbus_split_plan_t* out_plan
 ) {
@@ -457,10 +459,15 @@ ds41_status_t ds41_dualbus_plan_layer_split(
     constexpr double kCpuTmemUs = 31.833;
     constexpr double kCpuCrouteUs = 6.578;
     const double me_star = (me_star_override > 0.0) ? me_star_override : DS41_ME_STAR_CROSSOVER_DEFAULT;
+    const int32_t pcie_cap = (max_pcie_cold_slots > 0)
+        ? std::min<int32_t>(max_pcie_cold_slots, DS41_NUM_EXPERTS)
+        : DS41_NUM_EXPERTS;
     out_plan->crossover_me_star = me_star;
 
-    // Collect active cold experts sorted by descending M_e so heaviest experts go to PCIe H2D
-    // and sparse tail experts stay on 8-NUMA CPU, dynamically balancing makespan max(T_pcie, T_cpu)!
+    // M3.2 Step 4.4 Mandatory Contract:
+    //   Rank ALL k_gpu >= 1 Stage-DMA tiles (including tile0 at k_gpu == 1 for 512/768/1024 and
+    //   tile0..tile4 for 1536..8192) strictly by online prompt-actual cold expert_token_counts
+    //   descending Top-K — NEVER pin tile0 to an offline static zipf_top_tile!
     struct ColdItem { int32_t eid; int32_t cnt; };
     std::vector<ColdItem> cold;
     cold.reserve(DS41_NUM_EXPERTS);
@@ -477,35 +484,55 @@ ds41_status_t ds41_dualbus_plan_layer_split(
         return (a.cnt != b.cnt) ? (a.cnt > b.cnt) : (a.eid < b.eid);
     });
 
-    // Two-pass continuous load balancer:
-    //   1) Any expert with M_e >= ceil(me_star) is inherently faster on PCIe;
-    //   2) Any expert with M_e < me_star goes to whichever bus minimizes makespan max(pcie_us, cpu_us),
-    //      guaranteeing smooth strictly monotonic TTFT with ZERO global batch-threshold cliff!
-    double pcie_us = 0.0;
-    double cpu_us = 0.0;
-    for (const auto& it : cold) {
-        double cpu_cost = kCpuTmemUs + kCpuCrouteUs * static_cast<double>(it.cnt);
-        bool send_pcie = false;
-        if (static_cast<double>(it.cnt) >= me_star) {
-            // Only divert to CPU if PCIe queue is already further ahead than adding to CPU
-            send_pcie = (pcie_us + kPcieUsPerExpert <= cpu_us + cpu_cost);
-        } else {
-            // Sparse expert: prefer CPU unless CPU queue already exceeds PCIe queue + 350.6 us
-            send_pcie = (pcie_us + kPcieUsPerExpert < cpu_us + cpu_cost);
-        }
-        if (send_pcie) {
-            out_plan->pcie_cold_eids[out_plan->num_pcie_cold_experts++] = it.eid;
-            pcie_us += kPcieUsPerExpert;
-        } else {
-            out_plan->cpu_cold_eids[out_plan->num_cpu_cold_experts++] = it.eid;
-            cpu_us += cpu_cost;
+    // Exact O(N) Prefix-Top-K Makespan Minimizer:
+    //   Because PCIe H2D cost per cold expert is constant (350.6 us) while CPU cost
+    //   (31.833 + 6.578 * M_e us) increases strictly with M_e, by exchange argument the
+    //   makespan-optimal PCIe cold set is ALWAYS an exact prefix cold[0 .. best_k - 1]
+    //   of the online descending cold_counts Top-K order (1:1 with GPU torch.topk(cold_counts_d)).
+    const int32_t n_cold = static_cast<int32_t>(cold.size());
+    const int32_t max_k = std::min<int32_t>(n_cold, pcie_cap);
+    std::vector<double> suffix_cpu_us(static_cast<size_t>(n_cold) + 1, 0.0);
+    for (int32_t i = n_cold - 1; i >= 0; --i) {
+        double c = kCpuTmemUs + kCpuCrouteUs * static_cast<double>(cold[static_cast<size_t>(i)].cnt);
+        suffix_cpu_us[static_cast<size_t>(i)] = suffix_cpu_us[static_cast<size_t>(i) + 1] + c;
+    }
+
+    int32_t best_k = 0;
+    double best_makespan_us = suffix_cpu_us[0];
+    for (int32_t k = 1; k <= max_k; ++k) {
+        double p_us = static_cast<double>(k) * kPcieUsPerExpert;
+        double c_us = suffix_cpu_us[static_cast<size_t>(k)];
+        double mk = std::max(p_us, c_us);
+        if (mk < best_makespan_us) {
+            best_makespan_us = mk;
+            best_k = k;
         }
     }
 
+    for (int32_t i = 0; i < best_k; ++i) {
+        out_plan->pcie_cold_eids[out_plan->num_pcie_cold_experts++] = cold[static_cast<size_t>(i)].eid;
+    }
+    for (int32_t i = best_k; i < n_cold; ++i) {
+        out_plan->cpu_cold_eids[out_plan->num_cpu_cold_experts++] = cold[static_cast<size_t>(i)].eid;
+    }
+
+    const double pcie_us = static_cast<double>(best_k) * kPcieUsPerExpert;
+    const double cpu_us = suffix_cpu_us[static_cast<size_t>(best_k)];
     out_plan->est_pcie_ms = pcie_us * 1e-3;
     out_plan->est_cpu_ms = cpu_us * 1e-3;
     out_plan->est_layer_parallel_ms = std::max(pcie_us, cpu_us) * 1e-3;
     return DS41_OK;
+}
+
+ds41_status_t ds41_dualbus_plan_layer_split(
+    const int32_t expert_token_counts[DS41_NUM_EXPERTS],
+    const uint8_t is_hot_slot[DS41_NUM_EXPERTS],
+    double me_star_override,
+    ds41_dualbus_split_plan_t* out_plan
+) {
+    return ds41_dualbus_plan_layer_split_bounded(
+        expert_token_counts, is_hot_slot, /*max_pcie_cold_slots=*/0, me_star_override, out_plan
+    );
 }
 
 // ============================================================================

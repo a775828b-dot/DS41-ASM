@@ -382,6 +382,20 @@ ds41_status_t ds41_dualbus_plan_layer_split(
     ds41_dualbus_split_plan_t* out_plan
 );
 
+/* Bounded CUDA-Graph-fixed Stage-DMA tile planner (M3.2 Step 4.4 ruling):
+ * For any bucket with max_pcie_cold_slots > 0 (all k_gpu >= 1 tiles, e.g. 16 / 24 / 32 at
+ * 512 / 768 / 1024 and 64..160 at 1536..8192), ranks ALL PCIe Stage-DMA slots strictly from
+ * online prompt-actual cold expert_token_counts descending Top-K (NEVER pinning tile0 to an
+ * offline static zipf_top_tile, eliminating the k_gpu==1 1M+1024 cold-route leak onto CPU).
+ * When max_pcie_cold_slots <= 0, runs the unbounded continuous Me* = 48.46 makespan split. */
+ds41_status_t ds41_dualbus_plan_layer_split_bounded(
+    const int32_t expert_token_counts[DS41_NUM_EXPERTS],
+    const uint8_t is_hot_slot[DS41_NUM_EXPERTS],
+    int32_t max_pcie_cold_slots,
+    double me_star_override,
+    ds41_dualbus_split_plan_t* out_plan
+);
+
 /* 12-Slab Continuous Ring Pinned DMA Engine for XFW2-s2b 8-NUMA expert shards. */
 typedef struct ds41_stage12_dma_s ds41_stage12_dma_t;
 
@@ -1079,6 +1093,12 @@ typedef struct ds41_m3_bucket_plan_s {
 
 /* Select smallest fine-grained < 16K bucket >= n_tokens (never jumps to 2048 global cliff!). */
 int32_t ds41_m3_select_fine_bucket(int32_t n_tokens);
+
+/* Canonical all-40-layer 5-Tile CUDA-Graph Stage-DMA slot budget for < 16K fine buckets:
+ *   256->0, 512->16, 768->24, 1024->32 (k_gpu=1), 1536->64, 2048->64 (k_gpu=2),
+ *   3072->96 (k_gpu=3), 4096->128, 6144->128 (k_gpu=4), 8192->160 (k_gpu=5).
+ * Every slot in k_gpu >= 1 is populated via online dynamic cold_counts Top-K. */
+int32_t ds41_m3_default_5tile_pcie_cap(int32_t n_tokens);
 
 /* Plan continuous PCIe || CPU split for ANY layer l in [0..39] and ANY token count T < 16K. */
 ds41_status_t ds41_m3_plan_all40l_dualbus(
