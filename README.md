@@ -1,216 +1,220 @@
 # DS41-ASM ⚡
 
-**Run [DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai) up to `1M` context on a single 72 GB NVIDIA Blackwell workstation GPU (`SM120a`): lossless `0-ULP` weights, exact causal pyramid tail, bare-metal C++20/CUDA/ASM.**
+**简体中文** | [English](README_EN.md)
 
-There is no Python framework in the critical path. A custom `SM120a` PTX + dual-socket Zen 4 `AVX-512` `8-NUMA` engine (`libds41_asm.so`) drives the model across GPU GDDR7, host DDR5, Optane `io_uring`, and `4× PCIe 5.0 NVMe`, paired with a zero-allocation Rust HTTP/SSE gateway (`ds41-asm-server`).
+**DS41-ASM**（*DeepSeek-V4.1-Flash Assembly & Bare-Metal `1M` Super Single-Stream Engine*）是面向 **单卡 NVIDIA Blackwell 工作站 GPU（`SM120a`，`72 GB GDDR7`）+ 双路 Zen 4 `AVX-512` 8-NUMA 主机内存 + 双级 NVMe（2× Optane + 4× PCIe 5.0 SSD）** 专器专铸的 **`c=1 · 1M` 专属汇编级混合裸硅超级单发引擎**。
 
-Milestone **`M3 / M3.2` Functional `PASS` · 3 E2E Latency Residuals `DEFERRED` (`M4a → M4b`)** · [Verification Report](docs/11-M3-VERIFICATION-REPORT.md) · [Empirical JSON](bench/m3_empirical_results.json) · [Architecture](#-system-architecture) · [Build & Verify](#-build--verify) · [Porting Guide](#-hardware-porting--calibration) · [Docs](#-docs)
+稳态推理关键计算路径脱离 Python 框架开销：由自定义 `SM120a` PTX 融合大核与双路 Zen 4 `AVX-512` `8-NUMA` 微核引擎（`libds41_asm.so`）跨 GPU GDDR7、主机 DDR5、傲腾 `io_uring` 与 `4× PCIe 5.0 NVMe` 协同驱动 [DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai)（`0-ULP` 权重无损还原 + 精确因果金字塔尾窗），并配对零分配纯 Rust HTTP/SSE 增量网关（`ds41-asm-server`）。
 
----
-
-## ✨ What you get
-
-- **100% lossless (`0-ULP` & mathematical parity):** `s2b` routed experts reconstruct bit-for-bit (`0-ULP`); `L20..39` enforces the exact `2,541 → 128` causal pyramid tail (`|ΔNLL| = 4.41e-5`, eliminating the `128`-row truncation divergence proven in `T13`); official `copy_test (c=1, T=0)` passes **`0/8` bad chunks**.
-- **Native `SM120a` PTX kernels (`0` legacy indexer / combine):** `nsys` node-level CUDA Graph audit confirms `0` legacy `DSAFusedIndexerKernel` launches across prefill and decode—100% replaced by the `32`-head `m16n8k64` `MXFP4` streaming exact `Top-512` indexer (`0.349 ms` across 4 layers at `1M`, `M=6`), plus `60 MiB` persisting-L2 dense prefetch (`Op-1 = 5.456 ms`) and `1,051.7 GB/s` BF16 `lm_head` (`Op-2 = 1.570 ms`).
-- **Dual-bus heterogeneous MoE (`PCIe 5.0 ∥ 8-NUMA Zen 4`):** `70.50 GiB` bare `CUcontext` holds uncompressed FP8 dense weights, BF16 `lm_head`, `1M` `890 B/tok` FP4 KV cache, and **`S=63` hot experts/layer** (`0` VMM evictions); cold routes run on an `8.52 TFLOP/s` (`4.58 µs/route`) `AVX-512 BF16` microkernel with pre-attention `mHC` L3 prestash, while `<16K` prefill splits cold experts continuously across `57.2 GB/s` Stage-DMA and CPU at **$M_e^* = 48.46\text{ tokens}$**.
-- **Bit-exact odd non-`128` snapshots & `51,089`-step continuous stability:** `16 GiB DDR5 ZKV1` + `100 GiB 4×NVMe io_uring O_DIRECT` (`16.50–17.06 GB/s` read, fail-closed `/` root-disk refusal guard) with `L2/8/14` `c=2 Compressor` half-group residual + `40+3` layer SWA ring snapshots—verified **`1024/1024` tokens bit-exact (`0.00e+00` logprob diff)** at `M=1` and **`6/6` exact odd cache hits with `0` draft-acceptance ($\tau$) collapse** under `M=4 / M=6` speculative decoding (`505 / 1027 / 2053`), plus **`51,089` continuous single-PID `verify_steps` (`128,536` tok, `0 B` Swap, `0.0 MiB` VRAM drift)**.
-- **Single-stream `1M` speed & transparent `M4a → M4b` closure:** **`11,428–12,330 tok/s`** standalone exact-pyramid cold prefill (`10,806–11,031 tok/s` under PyTorch `35..41`-graph transitional host VRAM squeeze, scheduled for bare `CUcontext` restoration in `M4a`), **`116.4 tok/s`** sustained (`121.3–143.2 tok/s` peak) `128K` single-stream decode across `51,089` steps (`188–288 tok/s` target with `Full-1M SAM + REST` in `M4b`), and **`10/10` strictly dual-monotonic** `<16K` short-cold & `1M` incremental prefill (`601 → 2,844 ms`, `-1,003 ms` at `1M+1024` via all-tile online `cold_counts` Top-K).
+当前里程碑：**`M3 / M3.2` 功能门禁 `PASS` · 3 项端到端延迟残差 `DEFERRED`（`M4a → M4b` 收口中）** · [验证报告](docs/11-M3-VERIFICATION-REPORT.md) · [实测 JSON](bench/m3_empirical_results.json) · [系统架构](#️-系统架构与五大核心支点) · [编译与验证](#-编译与验证) · [仓库架构](#-仓库目录架构) · [跨机型迁移指南](#-跨机型迁移与硬件重标定指南) · [文档导航](#-文档导航)
 
 ---
 
-## 📊 Performance
+## ✨ 核心特性
 
-Measured on the reference single-GPU workstation (`1× RTX PRO 5000 Blackwell 72 GB SM120a` @ `300 W`, `2× 32-Core Zen 4 8-NUMA DDR5-4800`, `2× Optane P5800X`, `4× PCIe 5.0 NVMe`, CUDA 13.2 `sm_120a`, OS Scheme B). All numbers are real hardware measurements (`"synthetic": false`).
+- **100% 智力与精度无损（`0-ULP` 逐位还原与数学等价尾窗）：** `s2b` 路由专家严格按位还原（`0-ULP`）；`L20..39` 强制执行 `2,541 → 128` 精确因果金字塔尾窗与 `Reindex` 候选键填充（`|ΔNLL| = 4.41e-5`，根除 `T13` 证实的 `128` 行截断尾窗首词发散）；官方 `copy_test (c=1, T=0)` 实测 **`0/8` 错误块**。
+- **原生 `SM120a` PTX 融合核（`0` 旧版 Indexer / Combine）：** `nsys` 图节点级审计确认预填与解码全程 `0` 次旧版 `DSAFusedIndexerKernel` 启动——100% 替换为 `32` 头 `m16n8k64` `MXFP4` 流式精确 `Top-512` 索引核（`1M` 4 层仅 `0.349 ms` @ `M=6`），配合 `60 MiB` 持久 L2 空窗预取（`Op-1 = 5.456 ms`）与 `1,051.7 GB/s` 未压缩 BF16 `lm_head`（`Op-2 = 1.570 ms`）。
+- **双总线异构 MoE（`PCIe 5.0 ∥ 8-NUMA Zen 4`）：** `70.50 GiB` 裸 `CUcontext` 常驻未压缩 FP8 稠密权重、BF16 `lm_head`、`1M` `890 B/tok` FP4 KV 池与每层 **`S=63` 个热专家槽**（`0` VMM 驱逐）；冷路由运行于 **`8.52 TFLOP/s`**（`4.58 µs/route`）`AVX-512 BF16` 微核并叠加注意力前 `mHC` L3 预装；`<16K` 预填按在线 `cold_counts` Top-K 在 **$M_e^* = 48.46\text{ tokens}$** 交点处将冷专家连续分流至 `57.2 GB/s` Stage-DMA 与双路 CPU。
+- **非 `128` 奇数位逐位精确快照与 `51,089` 步连续长稳：** `16 GiB DDR5 ZKV1` + `100 GiB 4×NVMe io_uring O_DIRECT`（读取 `16.50–17.06 GB/s`，内置根分区 `/` 拒写护栏）保存 `L2/8/14` `c=2 Compressor` 半组残差与 `40+3` 层 SWA 环状态——`M=1` 下奇数位（`505 / 1027 / 2053`）恢复续写 **`1024/1024` token 逐位一致（`0.00e+00` logprob 差）**，`M=4 / M=6` 投机解码下 **`6/6` 精确命中奇数快照且首 32 步接受率 $\tau$ 零坍塌**；单 PID 连续 **`51,089` `verify_steps`（`128,536` tok，`0 B` Swap，`0.0 MiB` 显存漂移）**。
+- **单流 `1M` 速度与透明 `M4a → M4b` 演进闭环：** 独立精确金字塔冷预填达 **`11,428–12,330 tok/s`**（过渡宿主图池挤压下为 `10,806–11,031 tok/s`，`M4a` 回收显存恢复）；`128K` 单流解码 `51,089` 步持续 **`116.4 tok/s`**（峰值 `121.3–143.2 tok/s`，`M4b` 接入 `Full-1M SAM + REST` 后终局目标 `188–288 tok/s`）；`<16K` 短冷预填与 `1M` 多轮增量全 `10` 档 **`10/10` 严格双单调无凹坑**（`1M` 增量 `601 → 2,844 ms`，在线 `cold_counts` Top-K 在 `1M+1024` 净削减 `-1,003 ms`）。
 
-### Verified Milestone Results (`M0` → `M3.2`, Strict Zero-Asterisk Verdicts)
+---
 
-| Benchmark / Gate | Measured Result | Gate / Reference | Status |
+## 📊 实测性能与终局目标
+
+测试平台为参考单卡工作站（`1× RTX PRO 5000 Blackwell 72 GB SM120a` @ `300 W`、`2× 32 核 Zen 4 8-NUMA DDR5-4800`、`2× Optane P5800X`、`4× PCIe 5.0 NVMe`、CUDA 13.2 `sm_120a`、OS 方案 B）。全部数据均为真机实测（`"synthetic": false`）。
+
+### 已验收里程碑实测结果（`M0` → `M3.2`，零星号严格判定）
+
+| 测试项 / 门禁 | 真机实测值 | 门禁 / 对照基准 | 状态 |
 | :--- | ---: | ---: | :---: |
-| **`SM120a` `Op-1` 40L Dense + Router (`M=6`)** | **`5.456 ms/step`** (`136.4 µs/L`) | `<= 5.85 ms` (`+34.1%` w/ Persist-L2 + `evict_first`) | PASS |
-| **`SM120a` `Op-2` 3L Draft + Verify + KV (`M=6`)** | **`1.570 ms/step`** (`lm_head` `1,051.7 GB/s`) | `<= 1.58 ms` | PASS |
-| **`SM120a` `k2` `1M` 4L Exact `Top-512` Indexer** | **`0.349 ms` (`M=6`)** · **`0.452 ms` (`M=8`)** | `<= 0.50 ms` (`A2/A3 memcmp == 0`, `100%` Top-512) | PASS |
-| **Zen 4 `8-NUMA` `ds41_hybrid` `0-ULP` Microkernel** | **`8.52 TFLOP/s`** · **`4.581 µs/route`** | `0-ULP` vs reference, `ASan+UBSan` clean | PASS |
-| **Optane `4-Ring io_uring` Engram (`L1 + L14`)** | **`1.125M IOPS`** · **`0.000 ms` exposed wait** | `memcmp == 0` (`5.72 GiB` RAM scale table) | PASS |
-| **Tiered `1M` KV (`16G ZKV1` + `100G 4×NVMe`)** | **ZKV1 `73.6 / 95.9 ms`** · **NVMe `16.50–17.06 GB/s`** | `memcmp == 0`, fail-closed `/` refusal guard | PASS |
-| **Single-PID `51,089`-Step E2E Soak (`128K` ctx, `M=4`)** | **`128,536` tok** · **`116.36 tok/s`** · **`0 B` Swap** | `>= 50,000` `verify_steps`, `0.0 MiB` VRAM drift, `+0.63%` p50 | PASS |
-| **Odd Non-`128` Snapshots (`M=1` & `M=4/M=6` MTP)** | **`M=1`: `1024/1024` (`0.00e+00`)** · **`M=4/6`: `6/6` odd hit** | `505 / 1027 / 2053`, `0` $\tau$ collapse (`0.99×–1.20×` first-32) | PASS |
-| **Official `copy_test` (`c=1, T=0`) & Cold `EBD`** | **`0 / 8` bad chunks** · **`2/2` cold `SHA-256` match** | Lossless greedy + cross-process determinism | PASS |
-| **`nsys` Node-Level CUDA Graph Audit (Prefill + Decode)** | **`0` legacy indexer** · **`0` legacy combine** | `100%` native `SM120a` `k2` across `0K..1M` (`5/5` gates) | PASS |
-| **Standalone Exact-Pyramid Cold Prefill (`M1`)** | **`11,540 / 12,330 / 12,180 / 11,428 tok/s`** | `64K >= 10.01K`, `128K >= 12.03K`, `512K >= 11.69K`, `1M >= 11.41K` | PASS |
-| **Unified `41`-Graph Cold Prefill (`M3.1 / M3.2`)** | **`10,072 / 11,259 / 11,461 / 10,806 tok/s`** (`5-Tile`: `11,031`) | `-5%..-9%` vs `M1` due to `~1.03 GiB` PyTorch graph pool | DEFERRED (`M4a`) |
-| **`<16K` `5-Tile` Online Top-K Sweep (`256..8192`)** | **Cold `498 → 2,143 ms`** · **`1M` Inc **`601 → 2,844 ms`** | **`10/10` dual-monotonic** (`-1,003 ms` @ `+1K`); `nsys` recalibrated | DEFERRED (`M4a/M5`) |
-| **Unified `128K` Steady Decode Step (`S=63`, `30-Slab`)** | **Median `20.60 ms` (`M=4`)** · **`24.15 ms` (`M=6`)** | `<= 19.45 / 23.29 ms` (`+1.8..1.9 ms` transitional host inter-step gap) | DEFERRED (`M4a`) |
-| **Host Resource & Factory Restoration Redlines** | **`VmLck 18.35 GiB <= 22 GiB`** · **`0` VMM evictions** | `HugePages=0`, `Swap=0`, `128/128` CPUs `schedutil + n/a` | PASS |
+| **`SM120a` `Op-1` 40 层稠密 + 路由大核 (`M=6`)** | **`5.456 ms/步`** (`136.4 µs/层`) | `<= 5.85 ms` (持久 L2 + `evict_first` 提速 `+34.1%`) | PASS |
+| **`SM120a` `Op-2` 3 层草稿 + 校验 + KV (`M=6`)** | **`1.570 ms/步`** (`lm_head` `1,051.7 GB/s`) | `<= 1.58 ms` | PASS |
+| **`SM120a` `k2` `1M` 4 层精确 `Top-512` 索引核** | **`0.349 ms` (`M=6`)** · **`0.452 ms` (`M=8`)** | `<= 0.50 ms` (`A2/A3 memcmp == 0`, `100%` Top-512) | PASS |
+| **Zen 4 `8-NUMA` `ds41_hybrid` `0-ULP` 微核** | **`8.52 TFLOP/s`** · **`4.581 µs/route`** | `0-ULP` 逐位对齐，`ASan+UBSan` 零告警 | PASS |
+| **傲腾 `4-Ring io_uring` Engram (`L1 + L14`)** | **`1.125M IOPS`** · **`0.000 ms` 暴露等待** | `memcmp == 0` (`5.72 GiB` 内存缩放表常驻) | PASS |
+| **分层 `1M` KV (`16G ZKV1` + `100G 4×NVMe`)** | **ZKV1 `73.6 / 95.9 ms`** · **NVMe `16.50–17.06 GB/s`** | `memcmp == 0`，根分区 `/` Fail-Closed 拒写护栏 | PASS |
+| **单 PID `51,089` 步端到端长稳 (`128K`, `M=4`)** | **`128,536` tok** · **`116.36 tok/s`** · **`0 B` Swap** | `>= 50,000` `verify_steps`，`0.0 MiB` 显存漂移，`+0.63%` p50 | PASS |
+| **非 `128` 奇数位快照 (`M=1` & `M=4/M=6` MTP)** | **`M=1`: `1024/1024` (`0.00e+00`)** · **`M=4/6`: `6/6` 命中** | `505 / 1027 / 2053`，$\tau$ 零坍塌 (`0.99×–1.20×` 首 32 步) | PASS |
+| **官方 `copy_test` (`c=1, T=0`) 与冷启动 `EBD`** | **`0 / 8` 错误块** · **`2/2` 冷启动 `SHA-256` 一致** | 无损贪婪生成 + 跨进程确定性 | PASS |
+| **`nsys` 图节点级 CUDA Graph 审计（预填 + 解码）** | **`0` 旧版 Indexer** · **`0` 旧版 Combine** | `0K..1M` 100% 原生 `SM120a` `k2` (`5/5` 门禁通过) | PASS |
+| **独立精确金字塔冷启动预填 (`M1`)** | **`11,540 / 12,330 / 12,180 / 11,428 tok/s`** | `64K >= 10.01K`, `128K >= 12.03K`, `512K >= 11.69K`, `1M >= 11.41K` | PASS |
+| **统一 `41` 图核心冷预填 (`M3.1 / M3.2`)** | **`10,072 / 11,259 / 11,461 / 10,806 tok/s`** (`5-Tile`: `11,031`) | 受过渡宿主 `~1.03 GiB` 图池显存挤压较 `M1` 低 `5%–9%` | DEFERRED (`M4a`) |
+| **`<16K` `5-Tile` 在线 Top-K 扫描 (`256..8192`)** | **冷预填 `498 → 2,143 ms`** · **`1M` 增量 `601 → 2,844 ms`** | **`10/10` 严格双单调** (`+1K` 省 `-1,003 ms`)；`nsys` 物理重标定 | DEFERRED (`M4a/M5`) |
+| **统一 `128K` 稳态解码单步 (`S=63`, `30-Slab`)** | **中位 `20.60 ms` (`M=4`)** · **`24.15 ms` (`M=6`)** | `<= 19.45 / 23.29 ms` (含过渡宿主步间空隙，待 `M4a` 压缩) | DEFERRED (`M4a`) |
+| **主机资源红线与出厂状态恢复** | **`VmLck 18.35 GiB <= 22 GiB`** · **`0` VMM 驱逐** | `HugePages=0`, `Swap=0`, `128/128` 核恢复 `schedutil + n/a` | PASS |
 
-### End-State Calibrated Targets (`M0-3` & `M3.2` `nsys` Recalibration → `M4a → M4b → M5` Closure)
+### 终局标定目标（`M0-3` 与 `M3.2` `nsys` 物理重标定 → `M4a → M4b → M5` 收口）
 
-| Workload (`c=1`, 100% Exact Pyramid & `0-ULP`) | Baseline (`T2/T9/T11/T12`) | `DS41-ASM` Calibrated Target (`Hard Gate`) | Primary Mechanism & Closure Stage |
+| 负载场景（`c=1`，100% 精确金字塔 & `0-ULP`） | 现役基线 (`T2/T9/T11/T12`) | `DS41-ASM` 标定目标（`硬门禁`） | 核心机制与收口阶段 |
 | :--- | ---: | ---: | :--- |
-| **`64K` / `128K` Cold Prefill** | `9,466` / `11,533 tok/s` | **`10,562` (`>= 10.01K`)** / **`12,697` (`>= 12.03K`)** | Dual-bank ring DMA (`57.4 GB/s`) + bare `CUcontext` (`M4a` restores `M1` speed) |
-| **`512K` / `1M` Cold Prefill** | `10,956` / `10,563 tok/s` | **`12,338` (`>= 11.69K`)** / **`12,042` (`>= 11.41K`)** | Continuous ring DMA + native `SM120a` `k2` + full `5-Tile` tail (`M4a`) |
-| **`1M` Multi-Turn `+256` / `+1K` TTFT (`M3.2` Recal.)** | `0.487 s` *(c128)* / `1.439 s` | **`0.526 s` (`<= 0.568 s`)** / **`0.944 s` (`<= 1.020 s`)** | Exact `2,541→128` pyramid + online `cold_counts` Top-K + `<=3 ms` Rust `O(ΔN)` (`M4a/M5`) |
-| **`1M` Multi-Turn `+4K` / `+8K` TTFT (`M3.2` Recal.)** | `2.913 s` / `3.147 s` | **`1.778 s` (`<= 1.920 s`)** / **`2.644 s` (`<= 2.855 s`)** | `5-Tile` online Top-K (`64.5–72.8 GB` vs `121.45 GB` cliff) + `O(ΔN)` gateway (`M4a/M5`) |
-| **Bare Linear Step @ `128K` (`M=4` / `M=6`)** | `24.21 ms` / `28.67 ms` | **`18.04 ms` (`<= 19.45 ms`)** / **`21.56 ms` (`<= 23.29 ms`)** | `Op-1..5` native kernels + bare `CUcontext` device-closed `1.57 ms` inter-step (`M4a`) |
-| **`c=1` Open Prose (`zh/en`, `128K`, $M^*=4..6$)** | `107.4–109.4 tok/s` | **`118.5 tok/s` (`>= 109.7 tok/s`)** | Sustaining **`116.4 tok/s`** across `51,089` steps (`121.3 tok/s` peak); bare loop (`M4a/M4b`) |
-| **`c=1` New Code / Math (`128K`, $M^*=6$)** | `127.7–145.0 tok/s` | **`188.0 tok/s` (`>= 173.7 tok/s`)** | `22.69 ms` bare step + tri-source draft $\tau = 4.27$ (`M4b`) |
-| **`c=1` Repo Edit / Agent (`256K` / `1M`, $M^*=8$)** | `149.2` / `113.9 tok/s` | **`288.2` (`>= 266.6`)** / **`262.5 tok/s` (`>= 243.2`)** | `Full-1M SAM + REST` (`T9` measured `83.94%` hit rate at `1M`, $\tau = 6.88–7.60$, `M4b`) |
+| **`64K` / `128K` 冷启动预填** | `9,466` / `11,533 tok/s` | **`10,562` (`>= 10.01K`)** / **`12,697` (`>= 12.03K`)** | 连续环锁页 DMA (`57.4 GB/s`) + 回收导图显存 (`M4a` 恢复 `M1` 吞吐) |
+| **`512K` / `1M` 冷启动预填** | `10,956` / `10,563 tok/s` | **`12,338` (`>= 11.69K`)** / **`12,042` (`>= 11.41K`)** | 连续环 DMA + 原生 `SM120a` `k2` + 全 40 层 `5-Tile` 精确尾窗 (`M4a`) |
+| **`1M` 多轮增量 `+256` / `+1K` TTFT (`M3.2` 重标定)** | `0.487 s` *(c128)* / `1.439 s` | **`0.526 s` (`<= 0.568 s`)** / **`0.944 s` (`<= 1.020 s`)** | 精确 `2,541→128` 金字塔 + 在线 `cold_counts` Top-K + `<=3 ms` Rust `O(ΔN)` (`M4a/M5`) |
+| **`1M` 多轮增量 `+4K` / `+8K` TTFT (`M3.2` 重标定)** | `2.913 s` / `3.147 s` | **`1.778 s` (`<= 1.920 s`)** / **`2.644 s` (`<= 2.855 s`)** | `5-Tile` 在线 Top-K (`64.5–72.8 GB` vs 旧 `121.45 GB` 悬崖) + `O(ΔN)` 网关 (`M4a/M5`) |
+| **`128K` 固定宽度单步 (`M=4` / `M=6`)** | `24.21 ms` / `28.67 ms` | **`18.04 ms` (`<= 19.45 ms`)** / **`21.56 ms` (`<= 23.29 ms`)** | `Op-1..5` 原生算子 + 图内草稿/采样压缩与零轮询步间同步 (`M4a`) |
+| **`c=1` 开放散文 (`zh/en`, `128K`, $M^*=4..6$)** | `107.4–109.4 tok/s` | **`118.5 tok/s` (`>= 109.7 tok/s`)** | `51,089` 步持续实测 **`116.4 tok/s`**（峰值 `121.3 tok/s`）；图内步间收口 (`M4a/M4b`) |
+| **`c=1` 新写代码 / 数学 (`128K`, $M^*=6$)** | `127.7–145.0 tok/s` | **`188.0 tok/s` (`>= 173.7 tok/s`)** | `22.69 ms` 紧致单步 + 三源草稿 $\tau = 4.27$ (`M4b`) |
+| **`c=1` 仓库改写 / Agent (`256K` / `1M`, $M^*=8$)** | `149.2` / `113.9 tok/s` | **`288.2` (`>= 266.6`)** / **`262.5 tok/s` (`>= 243.2`)** | `Full-1M SAM + REST`（`T9` 实测 `1M` 命中率 `83.94%`，$\tau = 6.88–7.60$，`M4b`） |
 
-[M3 / M3.2 Full Report](docs/11-M3-VERIFICATION-REPORT.md) · [M2 Report](docs/10-M2-VERIFICATION-REPORT.md) · [M1 Report](docs/09-M1-VERIFICATION-REPORT.md) · [M0-3 15-Test Calibration](docs/07-M0-3-FULL-TEST-REPORT.md)
+[M3 / M3.2 完整验证报告](docs/11-M3-VERIFICATION-REPORT.md) · [M2 验证报告](docs/10-M2-VERIFICATION-REPORT.md) · [M1 验证报告](docs/09-M1-VERIFICATION-REPORT.md) · [M0-3 15 项真机标定总表](docs/07-M0-3-FULL-TEST-REPORT.md)
 
 ---
 
-## 🚀 Build & Verify
+## 🚀 编译与验证
 
-Requires **CUDA 13.2+** (`sm_120a` support), **CMake 3.24+**, a **C++20** compiler with `-march=znver4` (`AVX-512 BF16 + VBMI`), `libnuma`, and `liburing`.
+环境依赖：**CUDA 13.2+**（支持 `sm_120a`）、**CMake 3.24+**、支持 `-march=znver4`（`AVX-512 BF16 + VBMI`）的 **C++20** 编译器、`libnuma` 与 `liburing`。
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j 16
 
-# 1. SM120a K2 PTX parity (17.04M A2 + 16.78M A3 memcmp==0) & 1M 4-layer Top-512 latency
+# 1. SM120a K2 PTX 字节对拍 (17.04M A2 + 16.78M A3 memcmp==0) 与 1M 4 层 Top-512 延迟门禁
 ./build/test_m1_k2_indexer
 
-# 2. Real-weight 40-layer SM120a Op-1 dense megakernel + 3-layer DSpark Op-2 inter-step audit
+# 2. 真实权重 40 层 SM120a Op-1 稠密融合核 + 3 层 DSpark Op-2 步间延迟审计
 ./build/test_m2_sm120_megakernel \
   --model-dir /path/to/DeepSeek-V4.1-Flash \
   --draft-dir /path/to/DeepSeek-V4.1-Flash-draft
 
-# 3. Root-FS ('/') refusal guard, 16G ZKV1 + 100G 4xNVMe 1M memcmp==0, odd non-128 snapshots
+# 3. 根分区 ('/') 拒写护栏、16G ZKV1 + 100G 4xNVMe 1M memcmp==0 与奇数非 128 对齐精确快照校验
 ./build/test_m3_tiered_kv_and_snapshot \
   --nvme-dir /mnt/nvme0/kv --nvme-dir /mnt/nvme1/kv \
   --nvme-dir /mnt/nvme2/kv --nvme-dir /mnt/nvme3/kv
 
-# 4. Real 8-NUMA XFW2-s2b M_e*=48.46 256..8192 dual-bus sweep, W-TinyLFU (0 evictions) & 10x EBD
+# 4. 真实 8-NUMA XFW2-s2b M_e*=48.46 256..8192 双总线扫描、W-TinyLFU (0 驱逐) 与 10x EBD 确定性
 ./build/test_m3_dualbus_and_ebd --s2b-manifest /path/to/s2b_pool/manifest.json
 ```
 
 ---
 
-## 🏛️ System Architecture
+## 🏛️ 系统架构与五大核心支点
 
-### Five Calibrated Architectural Pillars
+### 五大实测校准架构支点
 
-1. **Five Native Operator Rewrites + OS Scheme `B` De-Jittering (`28.67 ms → 21.56 ms` @ `M=6`, `18.04 ms` @ `M=4`)**
-   - **OS Scheme `B` (`T14` optimal)**: enables `performance` governor and `pm_qos_resume_latency_us = 2..10 µs` strictly on the `112` compute logical CPUs (`C2` `800 µs` deep sleep blocked), leaving the `16` I/O threads on `schedutil` so idle threads never enter `96.6% cpuidle POLL` SMT contention;
-   - **`Op-1` Fused Dense Megakernel + `60 MiB` Persisting-L2 Window Prefetch (`5.456 ms`) & `Op-2` Device-Closed Inter-Step (`1.570 ms`)**: eliminates `~29` micro-launches/layer and prefetches next-layer uncompressed `FP8` weights (`wqa_wkva + wq_b + wo_a = 78.5 MiB` across persisting + normal L2) inside the `gpu_wait_cpu` window (`T6` ruled out inline GEMV `Huff16/DFloat11` decompression to preserve `1.02–1.22 TB/s` GDDR7 bandwidth);
-   - **`Op-3 + Op-4` Zen 4 `ds41_hybrid` `BF16` `0-ULP` Microkernel (`8.52 TFLOP/s`, `4.58 µs/route`) + Pre-Attention `mHC` Pre-Gate L3 Prestash (`T3` 40-layer `recall@8..12 = 36.0%–48.5%`, deep layers `60%+`)**;
-   - **`Op-5` Native `SM120a` MLA + Streaming `MXFP4` Exact `Top-512` Indexer (`k2`)**: `0.349–0.452 ms` across 4 layers at `1M` (`100%` exact `Top-512`).
-2. **Bare `CUcontext` `70.50 GiB` Static Three-Tier VRAM Map (`S=61..63` Resident Hot Slots, `0` VMM Evictions)**
-   Bare CUDA Driver context exposes **`70.50 GiB`** allocatable VRAM on a `72 GB` card—directly fitting uncompressed trunk non-routed weights (`6.41 GiB`), uncompressed `BF16 lm_head` (`1.23 GiB`), 3-layer draft weights (`7.39 GiB`), `890 B/tok` `1M` FP4 KV pages, and **`S=61..63` resident hot slots/layer** without runtime `cuMemUnmap` churn.
-3. **Mandatory Exact `2,541 → 128` Causal Pyramid Tail (`T13`) + $M_e^* = 48.46$ Per-Expert `PCIe ∥ CPU` Split**
-   - `T13` proved that `128`-row tail truncation diverges at token `1` on `20/20` samples (`ΔNLL = +0.119 ~ +0.316`), making the exact `L20..39` `2,541 → 128` pyramid + `Reindex` candidate key fill mandatory;
-   - Replaces the global `2,048`-token Stage-DMA cliff with continuous per-expert load balancing at **$M_e^* = 48.46\text{ tokens}$** across all `10` fine buckets (`256..8192`).
-4. **Tri-Source Lossless Draft Engine (`Full-1M SAM` + `REST` Repo Suffix Store + Session N-Gram) & Dynamic Width ($M^* = 4..8$)**
-   - At `~69.5%–71.7%` dynamic `W-TinyLFU` hit rate (`S=63`), each speculative candidate costs `~1.95 ms` marginal step latency; unguided prose/code stays tight at **`M* = 4..6`**, expanding to **`M* = 8..10`** only when `Full-1M SAM + REST` hits high-confidence chains (`T9`: `83.94%` hit steps at `1M`, $\tau = 6.88–7.69$).
-5. **Odd Non-`128` `Compressor` Exact Snapshots + `O(ΔN)` AOT Gateway + Immediate DSML Tool Streaming**
-   Captures `L2/8/14` `c=2 Compressor` half-group residuals and `L20..39` sliding-window ring state at any token boundary (`mod 128 != 0`), paired with `blake3` prefix caching and RFC-8259 fast token scanning (`<= 3 ms` parse at `1M`).
+1. **五大原生算子重写 + OS 方案 `B` 精准除抖（`M=6` 单步 `28.67 ms → 21.56 ms`，`M=4` `18.04 ms`）**
+   - **OS 方案 `B`（`T14` 实测最优）**：仅在 `112` 个计算逻辑核开启 `performance` 调速器与 `pm_qos_resume_latency_us = 2..10 µs`（阻断 `C2` `800 µs` 深睡），`16` 个 I/O 与控制线程保留 `schedutil`，避免全局 `/dev/cpu_dma_latency=0` 引发 `96.6% cpuidle POLL` 同核 SMT 算力争抢；
+   - **`Op-1` 稠密融合大核 + `60 MiB` 持久 L2 空窗预取（`5.456 ms`）与 `Op-2` 设备闭环步间（`1.570 ms`）**：消除每层 `~29` 次微核启动，利用 `gpu_wait_cpu` 窗口将下一层未压缩 `FP8` 权重（`wqa_wkva + wq_b + wo_a = 78.5 MiB`）预取入持久+普通 L2（`T6` 实测否决了 GEMV 内联 `Huff16/DFloat11` 解压，保住 `1.02–1.22 TB/s` GDDR7 峰值带宽）；
+   - **`Op-3 + Op-4` Zen 4 `ds41_hybrid` `BF16` `0-ULP` 微核（`8.52 TFLOP/s`，`4.58 µs/route`）+ 注意力前 `mHC` Pre-Gate L3 预装（`T3` 40 层平均 `recall@8..12 = 36.0%–48.5%`，深层 `60%+`）**；
+   - **`Op-5` 原生 `SM120a` MLA + 流式 `MXFP4` 精确 `Top-512` 索引核（`k2`）**：`1M` 下 4 层合计仅 `0.349–0.452 ms`（`100%` 精确 `Top-512`）。
+2. **裸 `CUcontext` `70.50 GiB` 三层静态显存池（常驻 `S=61..63` 热槽，`0` VMM 驱逐）**
+   `72 GB` 显卡在裸 CUDA Driver 上下文下可静态规划 **`70.50 GiB`** 显存——直接装下未压缩主干非路由权重（`6.41 GiB`）、未压缩 `BF16 lm_head`（`1.23 GiB`）、3 层草稿模型权重（`7.39 GiB`）、`890 B/tok` `1M` FP4 KV 页池，以及每层 **`S=61..63` 个常驻热专家槽**，运行期零 `cuMemUnmap` 抖动。
+3. **强制精确 `2,541 → 128` 因果金字塔尾窗（`T13`）+ $M_e^* = 48.46$ 按冷专家粒度 `PCIe ∥ CPU` 连续分流**
+   - `T13` 在 `20/20` 真实样本上证实 `128` 行截断尾窗在第 `1` 个生成词即发散（`ΔNLL = +0.119 ~ +0.316`），因此强制启用与全量计算数学等价的 `L20..39` `2,541 → 128` 因果金字塔尾窗与 `Reindex` 候选键填充；
+   - 废除 `2,048` token 全局一刀切 Stage-DMA 阈值，在 `256..8192` 全 10 个细粒度桶上按在线 `cold_counts` Top-K 与 **$M_e^* = 48.46\text{ tokens}$** 交点平滑切分 `PCIe ∥ CPU` 负载，彻底消除 `1K–4K` 吞吐凹坑。
+4. **三源无损草稿引擎（`Full-1M SAM` + `REST` 仓库双语料后缀库 + 会话 N-gram）与动态树宽（$M^* = 4..10$）**
+   - 在 `S=63` 动态 `W-TinyLFU` `~69.5%–71.7%` 命中率下，每增加 1 个投机候选词的边际步耗约 `1.95 ms`；无高分检索命中时锁死窄树 **`M* = 4..6`** 避开双路 CPU 算力墙，仅当 `82 MiB` 显存 `Full-1M SAM` 或 `REST` 命中高置信长链时动态扩至 **`M* = 8..10`**（`T9` 实测 `1M` 命中步占比 `83.94%`，$\tau = 6.88–7.69$）。
+5. **非 `128` 奇数位 `Compressor` 精确快照 + `O(ΔN)` 纯 Rust AOT 网关 + `<｜DSML｜>` 即时工具流**
+   在任意非 `128` 对齐边界精确捕获 `L2/8/14` `c=2 Compressor` 半组残差及 `L20..39` 滑窗环指针，配合 `blake3` 前缀缓存、`248-bit` 图像哈希哨兵与 RFC-8259 快速扫描（`1M` 解析 `<= 3 ms`）。
 
 ```mermaid
 flowchart TD
-    subgraph L0["Layer 0: OS Scheme B De-Jittering & Hardware Base (T14 Verified)"]
-        B1["112 Compute CPUs: performance + pm_qos=2..10us block C2 (16 I/O CPUs: schedutil, 0 cpuidle POLL contention)"]
-        B2["BIOS: APBDIS=1 + DF C-states disabled + [Optional Maintenance] Above-4G & 64G Resizable BAR"]
+    subgraph L0["第 0 层：OS 方案 B 精准除抖与硬件底座 (T14 实测闭环)"]
+        B1["112 计算核: performance + pm_qos=2..10us 阻断 C2 (16 I/O 核保留 schedutil, 0 cpuidle POLL 争抢)"]
+        B2["BIOS: APBDIS=1 + 关 DF C-states + [可选维护窗] Above-4G 与 64G Resizable BAR"]
     end
 
-    subgraph L1["Layer 1: Pure Rust Standard Gateway & Dual-Source Suffix Retrieval (ds41-asm-server)"]
-        R1["100% AOT Official Tokenizer/Vision + blake3 O(dN) & RFC-8259 Fast Scan (<=3ms) + Immediate DSML tool_use SSE"]
-        R2["Host REST Dual-Corpus Suffix Store (Repo + Session Output, T9 1M 83.94% hit rate) + Session N-gram Prior"]
-        R3["1M Prefix Table (248-bit wide sentinel) + Non-128 Exact Snapshot (L2/8/14 c=2 Compressor half-group residual)"]
+    subgraph L1["第 1 层：纯 Rust 标准增量网关与主机后缀检索层 (ds41-asm-server)"]
+        R1["100% AOT 官方分词/视觉预处理 + blake3 O(dN) 与 RFC-8259 快速扫描 (<=3ms) + 即时 DSML tool_use SSE"]
+        R2["主机 REST 双语料后缀库 (仓库代码 + 会话已生成文本, T9 1M 83.94% 命中率) + 会话 N-gram 先验"]
+        R3["1M 前缀表 (248-bit 宽哨兵) + 非 128 对齐精确快照 (L2/8/14 c=2 Compressor 半组残差)"]
     end
 
-    subgraph L2["Layer 2: C++20 Bare-Metal Control Plane, 70.50 GiB VRAM Pool & Dual-Bus Split (libds41_asm.so)"]
-        C1["70.50 GiB Bare CUcontext VRAM Pool: Uncompressed FP8 Dense + BF16 lm_head (1.05-1.22 TB/s) + S=61..63 Hot Slots"]
-        C2["Mandatory Exact Causal Pyramid Tail (2541->128 + Reindex, 0.000 dNLL) + Me*=48.46 PCIe || CPU Continuous Split"]
-        C3["Continuous Ring Pinned Stage-DMA (57.2-57.6 GB/s) + W-TinyLFU (ds=4) Zero-Blocking Hot-Slot Swapper"]
+    subgraph L2["第 2 层：C++20 裸硅控制面、70.50 GiB 显存池与双总线连续分流 (libds41_asm.so)"]
+        C1["70.50 GiB 裸 CUcontext 显存池: 未压缩 FP8 稠密 + BF16 lm_head (1.05-1.22 TB/s) + S=61..63 热槽"]
+        C2["强制精确因果金字塔尾窗 (2541->128 + Reindex, 0.000 dNLL) + Me*=48.46 PCIe || CPU 连续分流"]
+        C3["连续环锁页 Stage-DMA (57.2-57.6 GB/s) + W-TinyLFU (ds=4) 零阻塞热槽异步换入"]
     end
 
-    subgraph L3["Layer 3: Five-Operator Bare-Metal Heterogeneous Compute Layer"]
-        G1["SM120a Megakernel: 60 MiB Persist-L2 Prefetch in gpu_wait_cpu Window (Op-1 5.46ms) + Device Draft Loop (Op-2 1.57ms)<br/>Native m16n8k64 MXFP4 32-Head Streaming Exact Top-512 Indexer (1M 4L: 0.35-0.45ms, 0 legacy indexer)<br/>82MB Full-1M SAM + REST Gated Tree Width (M*=4..6 unguided, M*=8..10 on chain hit) + Calibrated ConfidenceHead"]
-        P1["Dual-Socket Zen 4 8-NUMA ds41_hybrid BF16 0-ULP Microkernel (8.52 TFLOP/s, c_route=4.58us/route)<br/>512b L1D LUT + <=16 ZMM Zero-Spill Unpack + Pre-Attention mHC Pre-Gate L3 Prestash (recall@12 48.5%->63.5%)"]
+    subgraph L3["第 3 层：五大算子裸硅异构计算层"]
+        G1["SM120a 融合大核: gpu_wait_cpu 空窗 60 MiB 持久 L2 预取 (Op-1 5.46ms) + 设备草稿闭环 (Op-2 1.57ms)<br/>原生 m16n8k64 MXFP4 32 头流式精确 Top-512 Indexer (1M 4L: 0.35-0.45ms, 0 旧版 Indexer)<br/>82MB Full-1M SAM + REST 门控动态树宽 (无命中 M*=4..6, 命中长链 M*=8..10) + 校准置信度头"]
+        P1["双路 Zen 4 8-NUMA ds41_hybrid BF16 0-ULP 微核 (8.52 TFLOP/s, c_route=4.58us/route)<br/>512b L1D 查表 + <=16 ZMM 零溢出解包 + 注意力前 mHC Pre-Gate L3 预装 (recall@12 48.5%->63.5%)"]
     end
 
-    subgraph L4["Layer 4: 5.72 GiB RAM Scale Table & Dual-Tier NVMe Direct Storage"]
-        S1["5.72 GiB Engram Scales in THP RAM + 2x Optane 4-Ring io_uring READ_FIXED (1.125M IOPS / 0.00ms exposed wait)"]
-        S2["16 GiB DDR5 ZKV1 + 4x PCIe 5.0 NVMe (100G Striped O_DIRECT KV Pool, 17.06 GB/s + XFW2-s2b 0-ULP Expert Shards)"]
+    subgraph L4["第 4 层：5.72 GiB 内存缩放表与双级 NVMe 直通存储层"]
+        S1["5.72 GiB Engram Scales 常驻 THP 内存 + 双傲腾 4-Ring io_uring READ_FIXED (1.125M IOPS / 0.00ms 暴露等待)"]
+        S2["16 GiB DDR5 ZKV1 + 4x PCIe 5.0 NVMe (100G 条带化 O_DIRECT KV 池, 17.06 GB/s + XFW2-s2b 0-ULP 专家分片)"]
     end
 
     L0 --> L1 --> L2 --> L3
-    R2 -.->|"High-score suffix candidates"| G1
-    G1 <-->|"ld.acquire.sys / 3.5us sync"| P1
+    R2 -.->|"高分后缀候选链"| G1
+    G1 <-->|"ld.acquire.sys / 3.5us 同步"| P1
     L2 <--> L4
 ```
 
 ---
 
-## 📂 Repository Layout
+## 📂 仓库目录架构
 
 ```text
 DS41-ASM/
-├── CMakeLists.txt                       # Builds libds41_asm.so & test binaries (-gencode arch=compute_120a,code=sm_120a + Zen 4 AVX-512)
+├── CMakeLists.txt                       # 构建 libds41_asm.so 与测试集 (-gencode arch=compute_120a,code=sm_120a + Zen 4 AVX-512)
+├── README.md                            # 项目主页说明（默认简体中文）
+├── README_EN.md                         # 项目英文版说明（English README）
 ├── include/
-│   └── ds41_asm_abi.h                   # Zero-copy C ABI (VRAM map, SM120a kernels, Zen 4 pool, ZKV1/NVMe KV, odd snapshots, Me* split)
+│   └── ds41_asm_abi.h                   # 零拷贝 C ABI（显存表、SM120a 算子、Zen 4 线程池、ZKV1/NVMe KV、奇数快照、Me* 分流）
 ├── csrc/
-│   ├── vram_c1_1m_layout.cpp            # 70.50 GiB bare CUcontext VRAM allocator (S=61..63 uncompressed) + 112-core pm_qos control
-│   ├── prefill_dualbus_pyramid.cpp      # Exact 2541->128 causal pyramid tail + Me*=48.46 per-cold-expert PCIe || CPU continuous split
-│   ├── engine_zen4.cpp                  # ds41_hybrid BF16 0-ULP zero-spill microkernel (8.52 TFLOP/s) + mHC pre-gate L3 prestash
-│   ├── stage_dma_and_nvme_p2p.cpp       # Continuous ring pinned Stage-DMA + W-TinyLFU (ds=4) zero-eviction background hot-slot swapper
-│   ├── optane_engram_uring.cpp          # 5.72 GiB RAM scale table + dual-Optane 4-Ring io_uring READ_FIXED engine
-│   ├── tiered_kvstore_uring.cpp         # 16G ZKV1 + 100G 4xNVMe O_DIRECT KV pool ('/' guard) + non-128 c=2 Compressor exact snapshot
-│   ├── m0_full_checkpoint_0ulp_audit.cpp# M0 full-checkpoint 0-ULP s2b & quantization bit-parity auditor
-│   ├── m0_sm120_gpu_audit.cu            # M0 SM120a hardware capability, L2 persistence & Tensor Core microbenchmark
-│   └── m0_zen4_bf16_bench.cpp           # M0 8-NUMA Zen 4 AVX-512 BF16 microkernel & memory-bandwidth benchmark
+│   ├── vram_c1_1m_layout.cpp            # 70.50 GiB 裸 CUcontext 显存规划器 (S=61..63 未压缩) + 112 核 pm_qos 除抖控制
+│   ├── prefill_dualbus_pyramid.cpp      # 精确 2541->128 因果金字塔尾窗 + Me*=48.46 冷专家在线 Top-K PCIe || CPU 连续分流
+│   ├── engine_zen4.cpp                  # ds41_hybrid BF16 0-ULP 零溢出微核 (8.52 TFLOP/s) + mHC Pre-Gate L3 预装引擎
+│   ├── stage_dma_and_nvme_p2p.cpp       # 连续环锁页 Stage-DMA + W-TinyLFU (ds=4) 零驱逐后台热槽替换器
+│   ├── optane_engram_uring.cpp          # 5.72 GiB 内存缩放表 + 双傲腾 4-Ring io_uring READ_FIXED 直通引擎
+│   ├── tiered_kvstore_uring.cpp         # 16G ZKV1 + 100G 4xNVMe O_DIRECT KV 池 ('/' 拒写护栏) + 非 128 c=2 Compressor 精确快照
+│   ├── m0_full_checkpoint_0ulp_audit.cpp# M0 全量权重 0-ULP s2b 与量化位级无损审计器
+│   ├── m0_sm120_gpu_audit.cu            # M0 SM120a 硬件能力、持久 L2 与 Tensor Core 微基准
+│   └── m0_zen4_bf16_bench.cpp           # M0 8-NUMA Zen 4 AVX-512 BF16 微核与内存带宽基准
 ├── kernels_sm120/
-│   ├── megakernel_decode_sm120.cu       # Op-1 fused 40L dense decode + 60 MiB persisting-L2 prefetch + Op-2 BF16 lm_head & draft loop
-│   ├── k1_mhc_norm_mxfp8.cu             # Batch-invariant 20-iter dynamic Sinkhorn mHC + RMSNorm + MXFP8 quantization
-│   ├── k2_fp4_mla_stream_topk.cu        # Native SM120a A2/A3 PTX quant + 32-head m16n8k64 MXFP4 streaming exact Top-512 indexer
-│   ├── k3_invrope_woa_wob_post.cu       # Fused 96-CTA router/pre-gate + FP8 TC shared expert + GPU-L2-synced 78.5 MiB combine prefetch
-│   └── k5_moe_m16n8k32_and_ebd.cu       # Hot-slot grouped MXFP4 MoE (L2::evict_first) + 3-limb EBD deterministic reduction kernel
+│   ├── megakernel_decode_sm120.cu       # Op-1 40 层稠密融合解码 + 60 MiB 持久 L2 预取 + Op-2 BF16 lm_head 与草稿校验环
+│   ├── k1_mhc_norm_mxfp8.cu             # 批不变 20 步动态 Sinkhorn mHC + RMSNorm + MXFP8 量化核
+│   ├── k2_fp4_mla_stream_topk.cu        # 原生 SM120a A2/A3 PTX 量化 + 32 头 m16n8k64 MXFP4 流式精确 Top-512 索引核
+│   ├── k3_invrope_woa_wob_post.cu       # 融合路由/Pre-Gate + FP8 TC 共享专家 + GPU-L2 同步 78.5 MiB Combine 预取核
+│   └── k5_moe_m16n8k32_and_ebd.cu       # 热槽分组 MXFP4 MoE (L2::evict_first) + 3-limb EBD 确定性归约核
 ├── tests/
-│   ├── test_m1_vram_layout.cpp          # M1 G1: 70.50 GiB bare CUcontext & 60.0 MiB persisting-L2 clamp gate
-│   ├── test_m1_k2_indexer.cu            # M1 G2/G3: A2/A3 33.8M-element PTX memcmp==0 & 1M 4-layer k2 <= 0.50 ms gate
-│   ├── test_m1_optane_engram.cpp        # M1 G4: Dual-Optane 4-Ring io_uring 1.125M IOPS & L1+L14 memcmp==0 gate
-│   ├── test_m1_pyramid_prefill.cu       # M1 G5: Exact 2541->128 causal pyramid tail mathematical parity test
-│   ├── test_m2_sm120_megakernel.cu      # M2: Real-weight 40L Op-1 (<=5.85 ms), Op-2 (<=1.58 ms), Sinkhorn & Persist-L2 A/B
-│   ├── test_m2_zen4_engine.cpp          # M2: 8-NUMA ds41_hybrid 0-ULP, 8.52 TFLOP/s & 50,000-step stability gate
-│   ├── test_m3_tiered_kv_and_snapshot.cpp # M3: '/' refusal guard, 1M ZKV1/4xNVMe memcmp==0 & odd non-128 0-bit snapshot gate
-│   └── test_m3_dualbus_and_ebd.cu       # M3: Real-s2b 256..8192 dual-monotonic sweep, 0-eviction W-TinyLFU & 10x EBD SHA-256 gate
-├── tools/                               # Roofline solver, T13 real-weight pyramid verifier, K2 weight auditor & OS Scheme B A/B scripts
-├── bench/                               # Non-synthetic ("synthetic": false) sanitized hardware JSONs (M0-3, M1, M2, M3 & M3.2 50K/MTP/nsys)
-└── docs/                                # 11 architecture specifications, handoff gates, and milestone verification reports
+│   ├── test_m1_vram_layout.cpp          # M1 G1: 70.50 GiB 裸 CUcontext 与 60.0 MiB 持久 L2 clamp 门禁
+│   ├── test_m1_k2_indexer.cu            # M1 G2/G3: A2/A3 33.8M 元素 PTX memcmp==0 与 1M 4 层 k2 <= 0.50 ms 门禁
+│   ├── test_m1_optane_engram.cpp        # M1 G4: 双傲腾 4-Ring io_uring 1.125M IOPS 与 L1+L14 memcmp==0 门禁
+│   ├── test_m1_pyramid_prefill.cu       # M1 G5: 精确 2541->128 因果金字塔尾窗数学等价性测试
+│   ├── test_m2_sm120_megakernel.cu      # M2: 真实权重 40 层 Op-1 (<=5.85 ms)、Op-2 (<=1.58 ms)、Sinkhorn 与持久 L2 A/B
+│   ├── test_m2_zen4_engine.cpp          # M2: 8-NUMA ds41_hybrid 0-ULP、8.52 TFLOP/s 与 50,000 步稳定性门禁
+│   ├── test_m3_tiered_kv_and_snapshot.cpp # M3: '/' 拒写护栏、1M ZKV1/4xNVMe memcmp==0 与奇数非 128 0-bit 快照门禁
+│   └── test_m3_dualbus_and_ebd.cu       # M3: 真实 s2b 256..8192 双单调扫描、0 驱逐 W-TinyLFU 与 10x EBD SHA-256 门禁
+├── tools/                               # 屋顶方程求解器、T13 真实权重金字塔校验器、K2 权重审计与 OS 方案 B A/B 脚本
+├── bench/                               # 非合成 ("synthetic": false) 全量脱敏真机实测 JSON（M0-3、M1、M2、M3 与 M3.2 50K/MTP/nsys）
+└── docs/                                # 11 份核心架构规范、执行交接门禁与里程碑实机验证报告
 ```
 
 ---
 
-## 🔧 Hardware Porting & Calibration
+## 🔧 跨机型迁移与硬件重标定指南
 
-`DS41-ASM` locks all routing and scheduling constants directly to the reference single-GPU workstation (`SM120a 72 GB PCIe 5.0 x16` + dual-socket `Zen 4 64C 8-NUMA DDR5-4800` + `2× Optane` + `4× PCIe 5.0 NVMe`) with zero runtime probing overhead. When porting to another machine, recalibrate and verify these **5 hardware parameters**:
+`DS41-ASM` 是针对参考单卡工作站（`SM120a 72 GB PCIe 5.0 x16` + 双路 `Zen 4 64C 8-NUMA DDR5-4800` + `2× Optane` + `4× PCIe 5.0 NVMe`）专器专铸的专项引擎，所有路由与分流常数均按真机物理实测直接固化，**零启动期探测开销**。若迁移至其他硬件配置，请重新标定并验证以下 **5 个硬件参数与必测点**：
 
-1. **Recalibrate the Dual-Bus Cold-Expert Crossover $M_e^*$ (Prevents `1K–8K` Prefill Craters)**
-   - **Formula**: $M_e^* = (t_{\text{PCIe}} - t_{\text{mem}}) / c_{\text{route}}$, where $t_{\text{PCIe}}$ is single cold-expert (`18.89 MiB`) pinned H2D time (`350.6 µs` on PCIe 5.0 x16 `56.5 GB/s`; `~760 µs` on PCIe 4.0 x16 `~26 GB/s`), and $t_{\text{mem}}, c_{\text{route}}$ are host DDR5 cold-expert read time and per-route CPU microkernel cost (`31.83 µs` and `6.58 µs` on reference 8-NUMA → `DS41_ME_STAR_CROSSOVER_DEFAULT = 48.46`).
-   - **Porting & Test Check**: On machines with **faster multi-channel DDR5 CPUs** or **PCIe 4.0 / cross-socket links**, $M_e^*$ shifts upward significantly (e.g. `t_mem = 18 µs, c_route = 4.5 µs` over PCIe 4.0 gives $M_e^* \approx 165$); pass the new value via `ds41_dualbus_plan_layer_split_bounded` (`me_star_override`, ranking **all `k_gpu >= 1` Stage-DMA tiles** strictly by online prompt-actual `cold_counts` Top-K rather than static offline `zipf_top_tile`), sweep `256 → 512 → 768 → 1024 → 1536 → 2048 → 3072 → 4096 → 6144 → 8192`, and verify **both `TTFT` and `tok/s = ΔN / TTFT` increase monotonically with zero `1K–4K` dip** while PCIe negotiates full `Gen5 x16` (`55–57.6 GB/s`).
-2. **Match GPU Target Architecture Suffix & Persisting-L2 Cap**
-   - **Porting & Test Check**: `CMakeLists.txt` targets Blackwell workstation `-gencode=arch=compute_120a,code=sm_120a` (`mma.sync.aligned.kind::mxf4...m16n8k64` and `cvt.rn.satfinite.e2m1x2.f32`); switch to `sm_100a` on datacenter Blackwell. Run `test_m1_vram_layout` and `test_m1_k2_indexer` to confirm `persistingL2CacheMaxSize` clamping (`60.0 MiB` on reference) and `100.0%` `A2/A3` + `Top-512` parity.
-3. **Resize Resident Hot Slots $S$ and Tree Width $M^*$ to Physical VRAM**
-   - **Porting & Test Check**: `72 GB` (`~70.5 GiB` bare `CUcontext`) fits uncompressed trunk + `1M` KV + **`S = 61..63` hot slots/layer** (`~70%` hit rate → unguided $M^* = 4..6$). On `96 GB` cards, expand the extra `~24 GiB` to **`S ≈ 92..95` hot slots/layer**; `< 72 GB` cards cannot hold unpruned `1M + S >= 58`. Verify `hot_slot_vmm_evictions == 0` with `>= 1.5 GiB` free driver margin.
-4. **Adapt NUMA Shard Count, OS Scheme `B` Core Masks & `VmLck` Cap**
-   - **Porting & Test Check**: Host CPU requires **`AVX-512 BF16` + `AVX-512 VBMI`** (`Zen 4 / Zen 5` or equivalent). Re-export `XFW2-s2b` shards matching `numactl -H` node count, apply `performance + pm_qos = 2..10 µs` only to compute cores while keeping IRQ/I/O cores on `schedutil` (**never open global `/dev/cpu_dma_latency = 0`**), and verify `HugePages_Total == 0`, `SwapDelta == 0 B`, `VmLck <= 22.0 GiB`, and `100%` `schedutil + n/a` restoration on exit.
-5. **Validate Engram Random-Read IOPS & Striped KV NVMe Throughput**
-   - **Porting & Test Check**: Reference hardware uses `2× Optane P5800X` (`4-Ring QD=256 io_uring READ_FIXED`, `1.125M IOPS`) for `L1 + L14` Engram tables (`5.72 GiB` scales in RAM). On TLC/QLC NVMe SSDs with higher 4KB random-read latency, lower `QD` and enlarge the pageable RAM row cache, then verify `memcmp == 0` and near-`0 ms` exposed wait via `test_m1_optane_engram`.
+1. **重标定双总线冷专家分流交点 $M_e^*$（防止 `1K–8K` 预填速度凹坑）**
+   - **标定公式**：$M_e^* = (t_{\text{PCIe}} - t_{\text{mem}}) / c_{\text{route}}$，其中 $t_{\text{PCIe}}$ 为单个冷专家（`18.89 MiB`）锁页 H2D 传输耗时（PCIe 5.0 x16 `56.5 GB/s` 下为 `350.6 µs`；PCIe 4.0 x16 `~26 GB/s` 下约 `760 µs`），$t_{\text{mem}}, c_{\text{route}}$ 分别为主机 DDR5 读取单专家耗时与 CPU 微核单路由计算耗时（参考机 8-NUMA 下为 `31.83 µs` 与 `6.58 µs` → `DS41_ME_STAR_CROSSOVER_DEFAULT = 48.46`）。
+   - **迁移注意与必测点**：在 **更高通道 DDR5 强 CPU** 或 **PCIe 4.0 / 跨路慢总线** 机型上，$M_e^*$ 会显著上移（例如 `t_mem = 18 µs, c_route = 4.5 µs` 配 PCIe 4.0 时 $M_e^* \approx 165$）；请通过 `ds41_dualbus_plan_layer_split_bounded`（`me_star_override`）传入新交点，确保所有 `k_gpu >= 1` 的 Stage-DMA Tile 严格按当轮真实 `cold_counts` 在线 Top-K 选入，并在 `256 → 512 → 768 → 1024 → 1536 → 2048 → 3072 → 4096 → 6144 → 8192` 全 10 桶实测确认 **`TTFT` 与 `tok/s = ΔN / TTFT` 严格双单调递增（`1K–4K` 零凹坑）** 且 PCIe 跑满协商带宽。
+2. **对齐 GPU 架构编译后缀与持久 L2 上限**
+   - **迁移注意与必测点**：`CMakeLists.txt` 默认针对工作站 Blackwell `-gencode=arch=compute_120a,code=sm_120a`（启用原生 `mma.sync.aligned.kind::mxf4...m16n8k64` 与 `cvt.rn.satfinite.e2m1x2.f32`）；数据中心 Blackwell 请切换为 `sm_100a`。迁移后运行 `test_m1_vram_layout` 与 `test_m1_k2_indexer`，验证 `persistingL2CacheMaxSize`（参考卡 `60.0 MiB`）与 `A2/A3` + `Top-512` `100.0%` 精度对齐。
+3. **按物理显存容量重设常驻热槽数 $S$ 与默认树宽 $M^*$**
+   - **迁移注意与必测点**：`72 GB` 显卡（裸 `CUcontext` `~70.5 GiB`）容纳未压缩主干 + `1M` KV + 每层 **`S = 61..63` 个热槽**（动态命中率 `~70%` → 无检索引导时最优 $M^* = 4..6$）。`96 GB` 显卡可将多出的 `~24 GiB` 扩至 **`S ≈ 92..95` 热槽/层**；`< 72 GB` 显卡无法在不裁剪 `1M` KV 的前提下维持 `S >= 58`。务必核验 `hot_slot_vmm_evictions == 0` 且驱动留有 `>= 1.25–1.5 GiB` 安全余量。
+4. **适配 NUMA 分片数、OS 方案 `B` 绑核掩码与 `VmLck` 上限**
+   - **迁移注意与必测点**：主机 CPU 需支持 **`AVX-512 BF16` + `AVX-512 VBMI`**（`Zen 4 / Zen 5` 或同级处理器）。按 `numactl -H` 实际节点数重新导出 `XFW2-s2b` 分片，仅对计算核施加 `performance + pm_qos = 2..10 µs`、将 I/O 与控制线程隔离在空闲 SMT 核（**严禁打开全局 `/dev/cpu_dma_latency = 0`**），并核验 `HugePages_Total == 0`、`SwapDelta == 0 B`、`VmLck <= 22.0 GiB` 及退出后 `100%` 恢复 `schedutil + n/a`。
+5. **核验 Engram 随机读 IOPS 与条带化 KV NVMe 带宽**
+   - **迁移注意与必测点**：参考机使用 `2× Optane P5800X`（`4-Ring QD=256 io_uring READ_FIXED`，`1.125M IOPS`）承载 `L1 + L14` Engram 表（`5.72 GiB` 缩放表常驻内存）。若替换为普通 TLC/QLC NVMe SSD（4KB 随机读延迟较高），请调低 `QD` 并放大可分页内存行缓存，随后通过 `test_m1_optane_engram` 确认 `memcmp == 0` 且暴露等待接近 `0 ms`。
 
 ---
 
-## 📚 Docs
+## 📚 文档导航
 
-| Milestone Reports | Empirical Data (`"synthetic": false`) | Architecture & Specs |
+| 里程碑验证报告 | 脱敏真机实测数据 (`"synthetic": false`) | 核心架构与施工门禁规范 |
 | :--- | :--- | :--- |
-| [11 · M3 & M3.2 Verification Report (Func PASS / Perf DEFERRED)](docs/11-M3-VERIFICATION-REPORT.md) | [M3 / M3.2 Hardware Results & 50K/MTP/nsys JSONs](bench/m3_empirical_results.json) | [01 · Roofline, `S=63` VRAM Map & OS/BIOS](docs/01-ROOFLINE-AND-MEMORY-MAP.md) |
-| [10 · M2 Verification Report](docs/10-M2-VERIFICATION-REPORT.md) | [M2 Hardware Results JSON](bench/m2_empirical_results.json) | [02 · `890 B/tok` FP4 KV, `0-ULP` & Pyramid](docs/02-DEEPINFER-FP4-KV-AND-PRECISION.md) |
-| [09 · M1 Verification Report (6/6)](docs/09-M1-VERIFICATION-REPORT.md) | [M1 Hardware Results JSON](bench/m1_empirical_results.json) | [03 · `SM120a` PTX & Zen 4 `BF16` Kernels](docs/03-SM120-PTX-AND-ZEN4-KERNELS.md) |
-| [07 · M0-3 Full 15-Test Report ✅](docs/07-M0-3-FULL-TEST-REPORT.md) | [M0-3 Full Calibration JSON](bench/m0_3_empirical_results.json) | [04 · Tri-Draft (`1M SAM+REST`) & Gateway](docs/04-CONDITIONAL-GRAPH-AND-STORAGE.md) |
-| [06 · M0 Empirical Summary ✅](docs/06-M0-EMPIRICAL-RESULTS.md) | [08 · M1→M5 Handoff & Review Gates](docs/08-EXECUTION-HANDOFF-AND-REVIEW-GATES.md) | [05 · M0→M5 Roadmap & Fail-Closed Gates](docs/05-ROADMAP-AND-VERIFICATION-GATES.md) |
+| [11 · M3 & M3.2 实机验证报告 (功能 PASS / 残差 DEFERRED)](docs/11-M3-VERIFICATION-REPORT.md) | [M3 / M3.2 真机结果与 50K/MTP/nsys JSON](bench/m3_empirical_results.json) | [01 · 屋顶方程、`S=63` 显存表与 OS/BIOS](docs/01-ROOFLINE-AND-MEMORY-MAP.md) |
+| [10 · M2 实机验证报告](docs/10-M2-VERIFICATION-REPORT.md) | [M2 真机实测 JSON](bench/m2_empirical_results.json) | [02 · `890 B/tok` FP4 KV、`0-ULP` 与金字塔尾窗](docs/02-DEEPINFER-FP4-KV-AND-PRECISION.md) |
+| [09 · M1 实机验证报告 (6/6)](docs/09-M1-VERIFICATION-REPORT.md) | [M1 真机实测 JSON](bench/m1_empirical_results.json) | [03 · `SM120a` PTX 与 Zen 4 `BF16` 算子规范](docs/03-SM120-PTX-AND-ZEN4-KERNELS.md) |
+| [07 · M0-3 全量 15 项补测报告 ✅](docs/07-M0-3-FULL-TEST-REPORT.md) | [M0-3 全量标定总表 JSON](bench/m0_3_empirical_results.json) | [04 · 三源草稿 (`1M SAM+REST`) 与增量网关](docs/04-CONDITIONAL-GRAPH-AND-STORAGE.md) |
+| [06 · M0 裸硅实测摘要 ✅](docs/06-M0-EMPIRICAL-RESULTS.md) | [08 · M1→M5 执行交接与审核门禁规范](docs/08-EXECUTION-HANDOFF-AND-REVIEW-GATES.md) | [05 · M0→M5 递进路线与 Fail-Closed 门禁](docs/05-ROADMAP-AND-VERIFICATION-GATES.md) |
 
 ---
 
-## 📄 License
+## 📄 开源许可
 
-Licensed under the [Apache-2.0 License](LICENSE). Model weights remain subject to their upstream license terms.
+本项目采用 [Apache-2.0 License](LICENSE) 开源许可；模型权重遵循其上游发布许可条款。
