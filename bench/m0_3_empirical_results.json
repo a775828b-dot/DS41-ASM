@@ -3418,14 +3418,14 @@
     "meta": {
       "test_id": "T2_step_vs_ctx",
       "synthetic": false,
-      "engine": "baseline-engine v0.6.0 probe (v29 Core, SAM=off, adaptive_verification=off)",
+      "engine": "baseline-engine v0.6.0 probe (v0.6.0 Core, SAM=off, adaptive_verification=off)",
       "engine_commit": "28c3dfe",
       "sam_enabled": false,
       "causal_trunc_enabled": false,
       "adaptive_verification": false,
       "cpu_governor": "schedutil",
       "date": "2026-12-23T19:30:58+0800",
-      "notes": "M1 uses --mtp-draft-tokens 0 (exact decode1 M=1.000). M4, M6, M8 use native LoadOptions::adaptive_verification=Some(false) + --mtp-draft-tokens {3,5,7} (exact c=1 M=4.000, 6.000, 8.000). M12, M16, M24 run v29's compiled packed-speculative{2,4}x8-tokens{12,16,24} graphs inside a strictly bounded co-running multi-slot window."
+      "notes": "M1 uses --mtp-draft-tokens 0 (exact decode1 M=1.000). M4, M6, M8 use native LoadOptions::adaptive_verification=Some(false) + --mtp-draft-tokens {3,5,7} (exact c=1 M=4.000, 6.000, 8.000). M12, M16, M24 run v0.6.0's compiled packed-speculative{2,4}x8-tokens{12,16,24} graphs inside a strictly bounded co-running multi-slot window."
     },
     "matrix": {
       "M1": {
@@ -54760,7 +54760,7 @@
       "test_id": "T9_sam_ab",
       "synthetic": false,
       "temperature": 0.0,
-      "engine": "baseline-engine v0.6.0 probe (v29 Core)",
+      "engine": "baseline-engine v0.6.0 probe (v0.6.0 Core)",
       "date": "2026-12-23T20:37:27+0800"
     },
     "sessions": {
@@ -55411,7 +55411,7 @@
           "cpu_combine_wait_ms": 234.6,
           "total_128row_tail_kernels_ms": 288.09,
           "pcie_stage_dma_bytes_in_tail": 0,
-          "note": "In v29 Core, L0..19 encoder streams 11 STAGE_DMA tiles/layer (220 tiles/chunk = 121.45 GB), whereas L20..39 128-row decoder tail ALREADY dispatches cold experts to 8-NUMA CPU via hybrid_moe_combine_kernel (0 B extra PCIe STAGE_DMA in decoder tail!)."
+          "note": "In v0.6.0 Core, L0..19 encoder streams 11 STAGE_DMA tiles/layer (220 tiles/chunk = 121.45 GB), whereas L20..39 128-row decoder tail ALREADY dispatches cold experts to 8-NUMA CPU via hybrid_moe_combine_kernel (0 B extra PCIe STAGE_DMA in decoder tail!)."
         }
       }
     },
@@ -55522,7 +55522,7 @@
           "cpu_combine_wait_ms": 133.1,
           "total_128row_tail_kernels_ms": 184.41,
           "pcie_stage_dma_bytes_in_tail": 0,
-          "note": "In v29 Core, L0..19 encoder streams 11 STAGE_DMA tiles/layer (220 tiles/chunk = 121.45 GB), whereas L20..39 128-row decoder tail ALREADY dispatches cold experts to 8-NUMA CPU via hybrid_moe_combine_kernel (0 B extra PCIe STAGE_DMA in decoder tail!)."
+          "note": "In v0.6.0 Core, L0..19 encoder streams 11 STAGE_DMA tiles/layer (220 tiles/chunk = 121.45 GB), whereas L20..39 128-row decoder tail ALREADY dispatches cold experts to 8-NUMA CPU via hybrid_moe_combine_kernel (0 B extra PCIe STAGE_DMA in decoder tail!)."
         }
       }
     },
@@ -55709,7 +55709,7 @@
           "cpu_combine_wait_ms": 150.0,
           "total_128row_tail_kernels_ms": 236.54,
           "pcie_stage_dma_bytes_in_tail": 0,
-          "note": "In v29 Core, L0..19 encoder streams 11 STAGE_DMA tiles/layer (220 tiles/chunk = 121.45 GB), whereas L20..39 128-row decoder tail ALREADY dispatches cold experts to 8-NUMA CPU via hybrid_moe_combine_kernel (0 B extra PCIe STAGE_DMA in decoder tail!)."
+          "note": "In v0.6.0 Core, L0..19 encoder streams 11 STAGE_DMA tiles/layer (220 tiles/chunk = 121.45 GB), whereas L20..39 128-row decoder tail ALREADY dispatches cold experts to 8-NUMA CPU via hybrid_moe_combine_kernel (0 B extra PCIe STAGE_DMA in decoder tail!)."
         }
       }
     },
@@ -55826,7 +55826,7 @@
           "cpu_combine_wait_ms": 206.48,
           "total_128row_tail_kernels_ms": 495.3,
           "pcie_stage_dma_bytes_in_tail": 0,
-          "note": "In v29 Core, L0..19 encoder streams 11 STAGE_DMA tiles/layer (220 tiles/chunk = 121.45 GB), whereas L20..39 128-row decoder tail ALREADY dispatches cold experts to 8-NUMA CPU via hybrid_moe_combine_kernel (0 B extra PCIe STAGE_DMA in decoder tail!)."
+          "note": "In v0.6.0 Core, L0..19 encoder streams 11 STAGE_DMA tiles/layer (220 tiles/chunk = 121.45 GB), whereas L20..39 128-row decoder tail ALREADY dispatches cold experts to 8-NUMA CPU via hybrid_moe_combine_kernel (0 B extra PCIe STAGE_DMA in decoder tail!)."
         }
       }
     },
@@ -55952,7 +55952,7 @@
           "cpu_combine_wait_ms": 871.74,
           "total_128row_tail_kernels_ms": 1413.3,
           "pcie_stage_dma_bytes_in_tail": 0,
-          "note": "In v29 Core, L0..19 encoder streams 11 STAGE_DMA tiles/layer (220 tiles/chunk = 121.45 GB), whereas L20..39 128-row decoder tail ALREADY dispatches cold experts to 8-NUMA CPU via hybrid_moe_combine_kernel (0 B extra PCIe STAGE_DMA in decoder tail!)."
+          "note": "In v0.6.0 Core, L0..19 encoder streams 11 STAGE_DMA tiles/layer (220 tiles/chunk = 121.45 GB), whereas L20..39 128-row decoder tail ALREADY dispatches cold experts to 8-NUMA CPU via hybrid_moe_combine_kernel (0 B extra PCIe STAGE_DMA in decoder tail!)."
         }
       }
     },
@@ -56104,7 +56104,7 @@
               "cpu_combine_wait_ms": 315.12,
               "total_128row_tail_kernels_ms": 333.92,
               "pcie_stage_dma_bytes_in_tail": 0,
-              "note": "In v29 Core, L0..19 encoder streams 11 STAGE_DMA tiles/layer (220 tiles/chunk = 121.45 GB), whereas L20..39 128-row decoder tail ALREADY dispatches cold experts to 8-NUMA CPU via hybrid_moe_combine_kernel (0 B extra PCIe STAGE_DMA in decoder tail!)."
+              "note": "In v0.6.0 Core, L0..19 encoder streams 11 STAGE_DMA tiles/layer (220 tiles/chunk = 121.45 GB), whereas L20..39 128-row decoder tail ALREADY dispatches cold experts to 8-NUMA CPU via hybrid_moe_combine_kernel (0 B extra PCIe STAGE_DMA in decoder tail!)."
             }
           }
         },
@@ -56212,7 +56212,7 @@
               "cpu_combine_wait_ms": 118.04,
               "total_128row_tail_kernels_ms": 135.45,
               "pcie_stage_dma_bytes_in_tail": 0,
-              "note": "In v29 Core, L0..19 encoder streams 11 STAGE_DMA tiles/layer (220 tiles/chunk = 121.45 GB), whereas L20..39 128-row decoder tail ALREADY dispatches cold experts to 8-NUMA CPU via hybrid_moe_combine_kernel (0 B extra PCIe STAGE_DMA in decoder tail!)."
+              "note": "In v0.6.0 Core, L0..19 encoder streams 11 STAGE_DMA tiles/layer (220 tiles/chunk = 121.45 GB), whereas L20..39 128-row decoder tail ALREADY dispatches cold experts to 8-NUMA CPU via hybrid_moe_combine_kernel (0 B extra PCIe STAGE_DMA in decoder tail!)."
             }
           }
         },
@@ -56322,7 +56322,7 @@
               "cpu_combine_wait_ms": 111.95,
               "total_128row_tail_kernels_ms": 126.43,
               "pcie_stage_dma_bytes_in_tail": 0,
-              "note": "In v29 Core, L0..19 encoder streams 11 STAGE_DMA tiles/layer (220 tiles/chunk = 121.45 GB), whereas L20..39 128-row decoder tail ALREADY dispatches cold experts to 8-NUMA CPU via hybrid_moe_combine_kernel (0 B extra PCIe STAGE_DMA in decoder tail!)."
+              "note": "In v0.6.0 Core, L0..19 encoder streams 11 STAGE_DMA tiles/layer (220 tiles/chunk = 121.45 GB), whereas L20..39 128-row decoder tail ALREADY dispatches cold experts to 8-NUMA CPU via hybrid_moe_combine_kernel (0 B extra PCIe STAGE_DMA in decoder tail!)."
             }
           }
         },
@@ -56432,7 +56432,7 @@
               "cpu_combine_wait_ms": 153.44,
               "total_128row_tail_kernels_ms": 178.31,
               "pcie_stage_dma_bytes_in_tail": 0,
-              "note": "In v29 Core, L0..19 encoder streams 11 STAGE_DMA tiles/layer (220 tiles/chunk = 121.45 GB), whereas L20..39 128-row decoder tail ALREADY dispatches cold experts to 8-NUMA CPU via hybrid_moe_combine_kernel (0 B extra PCIe STAGE_DMA in decoder tail!)."
+              "note": "In v0.6.0 Core, L0..19 encoder streams 11 STAGE_DMA tiles/layer (220 tiles/chunk = 121.45 GB), whereas L20..39 128-row decoder tail ALREADY dispatches cold experts to 8-NUMA CPU via hybrid_moe_combine_kernel (0 B extra PCIe STAGE_DMA in decoder tail!)."
             }
           }
         }
@@ -56542,7 +56542,7 @@
               "cpu_combine_wait_ms": 332.74,
               "total_128row_tail_kernels_ms": 351.52,
               "pcie_stage_dma_bytes_in_tail": 0,
-              "note": "In v29 Core, L0..19 encoder streams 11 STAGE_DMA tiles/layer (220 tiles/chunk = 121.45 GB), whereas L20..39 128-row decoder tail ALREADY dispatches cold experts to 8-NUMA CPU via hybrid_moe_combine_kernel (0 B extra PCIe STAGE_DMA in decoder tail!)."
+              "note": "In v0.6.0 Core, L0..19 encoder streams 11 STAGE_DMA tiles/layer (220 tiles/chunk = 121.45 GB), whereas L20..39 128-row decoder tail ALREADY dispatches cold experts to 8-NUMA CPU via hybrid_moe_combine_kernel (0 B extra PCIe STAGE_DMA in decoder tail!)."
             }
           }
         },
@@ -56650,7 +56650,7 @@
               "cpu_combine_wait_ms": 112.65,
               "total_128row_tail_kernels_ms": 129.99,
               "pcie_stage_dma_bytes_in_tail": 0,
-              "note": "In v29 Core, L0..19 encoder streams 11 STAGE_DMA tiles/layer (220 tiles/chunk = 121.45 GB), whereas L20..39 128-row decoder tail ALREADY dispatches cold experts to 8-NUMA CPU via hybrid_moe_combine_kernel (0 B extra PCIe STAGE_DMA in decoder tail!)."
+              "note": "In v0.6.0 Core, L0..19 encoder streams 11 STAGE_DMA tiles/layer (220 tiles/chunk = 121.45 GB), whereas L20..39 128-row decoder tail ALREADY dispatches cold experts to 8-NUMA CPU via hybrid_moe_combine_kernel (0 B extra PCIe STAGE_DMA in decoder tail!)."
             }
           }
         },
@@ -56760,7 +56760,7 @@
               "cpu_combine_wait_ms": 147.75,
               "total_128row_tail_kernels_ms": 162.25,
               "pcie_stage_dma_bytes_in_tail": 0,
-              "note": "In v29 Core, L0..19 encoder streams 11 STAGE_DMA tiles/layer (220 tiles/chunk = 121.45 GB), whereas L20..39 128-row decoder tail ALREADY dispatches cold experts to 8-NUMA CPU via hybrid_moe_combine_kernel (0 B extra PCIe STAGE_DMA in decoder tail!)."
+              "note": "In v0.6.0 Core, L0..19 encoder streams 11 STAGE_DMA tiles/layer (220 tiles/chunk = 121.45 GB), whereas L20..39 128-row decoder tail ALREADY dispatches cold experts to 8-NUMA CPU via hybrid_moe_combine_kernel (0 B extra PCIe STAGE_DMA in decoder tail!)."
             }
           }
         },
@@ -56870,7 +56870,7 @@
               "cpu_combine_wait_ms": 163.58,
               "total_128row_tail_kernels_ms": 188.47,
               "pcie_stage_dma_bytes_in_tail": 0,
-              "note": "In v29 Core, L0..19 encoder streams 11 STAGE_DMA tiles/layer (220 tiles/chunk = 121.45 GB), whereas L20..39 128-row decoder tail ALREADY dispatches cold experts to 8-NUMA CPU via hybrid_moe_combine_kernel (0 B extra PCIe STAGE_DMA in decoder tail!)."
+              "note": "In v0.6.0 Core, L0..19 encoder streams 11 STAGE_DMA tiles/layer (220 tiles/chunk = 121.45 GB), whereas L20..39 128-row decoder tail ALREADY dispatches cold experts to 8-NUMA CPU via hybrid_moe_combine_kernel (0 B extra PCIe STAGE_DMA in decoder tail!)."
             }
           }
         }
@@ -57439,7 +57439,7 @@
     "meta": {
       "test_id": "T14_os_ab",
       "synthetic": false,
-      "engine": "baseline-engine v0.6.0 (v29 Core)",
+      "engine": "baseline-engine v0.6.0 (v0.6.0 Core)",
       "engine_commit": "28c3dfe",
       "gpu_initial": "NVIDIA RTX PRO 5000 72GB Blackwell, 595.112.07, 180 MHz, 405 MHz, 16.07 W",
       "date": "2026-12-23T17:52:50+0800",
@@ -59389,7 +59389,7 @@
       }
     },
     "per_optimization_waterfall_M6_128K": {
-      "0_stock_v29_M6_step_ms": 28.609,
+      "0_stock_v060_M6_step_ms": 28.609,
       "0_T2_measured_M6_128K_p50_ms": 28.67,
       "1_op1_persistent_L2_60MiB_dense_fusion_delta_ms": -3.954,
       "2_op2_device_draft_and_conditional_graph_inter_step_delta_ms": -0.784,

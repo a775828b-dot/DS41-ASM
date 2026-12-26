@@ -363,8 +363,8 @@
         "cpu_summary_line": "[baseline_engine-cpu SUMMARY] total_calls=69135 decode_calls=69135 avg_tok=8.24 avg_routes=8.70 avg_uniq=6.53 | avg_cpu=237.5us (p50=229.3 p95=549.8 p99=811.4 prep=0.4 pack=0.1 max=17375.0us) | gpu_inter_layer=288.5us gpu_inter_step=3559.6us | gpu_wait_cpu=39.7us(cpu_early=72.2%) | est_step=24.31ms | prestash=69674(pregate=69594,aborts=61827,hits=131855) | dyn_swaps=8430(gpu_hit=76.4%,burst=431/21,aborts=15,evict=9us,repack=495us,dma=16us,pub=24us) | timeouts=0",
         "log_file": "<workspace_dir>/m2_results/m2_ab_ds41_m2_M6.log"
       },
-      "v29_base_M4": {
-        "tag": "v29_base",
+      "v060_base_M4": {
+        "tag": "v060_base",
         "target_M": 4,
         "hot_slots": 61,
         "lanes_per_node": 14,
@@ -446,10 +446,10 @@
         "libds41_zen4_linked_log": false,
         "persist_l2_clamped_log": true,
         "cpu_summary_line": "[baseline_engine-cpu SUMMARY] total_calls=46994 decode_calls=46994 avg_tok=5.78 avg_routes=7.14 avg_uniq=5.24 | avg_cpu=222.0us (p50=199.3 p95=445.9 p99=722.8 prep=0.4 pack=0.1 max=17119.9us) | gpu_inter_layer=270.3us gpu_inter_step=3632.6us | gpu_wait_cpu=68.4us(cpu_early=59.5%) | est_step=23.05ms | prestash=46994(pregate=0,aborts=16790,hits=57038) | dyn_swaps=5646(gpu_hit=72.5%,burst=281/16,aborts=8,evict=10us,repack=479us,dma=17us,pub=25us) | timeouts=0",
-        "log_file": "<workspace_dir>/m2_results/m2_ab_v29_base_M4.log"
+        "log_file": "<workspace_dir>/m2_results/m2_ab_v060_base_M4.log"
       },
-      "v29_base_M6": {
-        "tag": "v29_base",
+      "v060_base_M6": {
+        "tag": "v060_base",
         "target_M": 6,
         "hot_slots": 61,
         "lanes_per_node": 14,
@@ -531,7 +531,7 @@
         "libds41_zen4_linked_log": false,
         "persist_l2_clamped_log": true,
         "cpu_summary_line": "[baseline_engine-cpu SUMMARY] total_calls=46978 decode_calls=46978 avg_tok=7.74 avg_routes=9.70 avg_uniq=6.99 | avg_cpu=281.9us (p50=268.8 p95=605.9 p99=935.6 prep=0.4 pack=0.1 max=18297.9us) | gpu_inter_layer=289.3us gpu_inter_step=3676.7us | gpu_wait_cpu=86.5us(cpu_early=55.7%) | est_step=26.23ms | prestash=46978(pregate=0,aborts=6923,hits=75148) | dyn_swaps=5856(gpu_hit=74.1%,burst=311/15,aborts=4,evict=9us,repack=492us,dma=16us,pub=24us) | timeouts=0",
-        "log_file": "<workspace_dir>/m2_results/m2_ab_v29_base_M6.log"
+        "log_file": "<workspace_dir>/m2_results/m2_ab_v060_base_M6.log"
       }
     },
     "verify": {
@@ -711,11 +711,11 @@
     "gates": {
       "m4_128k_steady_median_p50_ms": 20.686,
       "m4_128k_steady_best_p50_ms": 20.192,
-      "v29_m4_128k_steady_median_p50_ms": 21.767,
+      "v060_m4_128k_steady_median_p50_ms": 21.767,
       "gate_m4_128k_le_19_45ms_pass": false,
       "m6_128k_steady_median_p50_ms": 23.287,
       "m6_128k_steady_best_p50_ms": 23.051,
-      "v29_m6_128k_steady_median_p50_ms": 25.991,
+      "v060_m6_128k_steady_median_p50_ms": 25.991,
       "gate_m6_128k_le_23_29ms_pass": true,
       "gate_copy_test_0_of_8_pass": true,
       "gate_t15_greedy_suite_pass": true,
@@ -730,19 +730,19 @@
       "pass": false,
       "m4_128k_6r_median_p50_ms": 20.168,
       "m4_128k_6r_best_p50_ms": 19.688,
-      "v29_m4_128k_6r_median_p50_ms": 22.283,
-      "v29_m4_128k_6r_best_p50_ms": 21.116,
+      "v060_m4_128k_6r_median_p50_ms": 22.283,
+      "v060_m4_128k_6r_best_p50_ms": 21.116,
       "m4_128k_matched_prose_median_p50_ms": 20.337,
       "m4_128k_matched_prose_best_p50_ms": 20.254,
-      "v29_m4_128k_matched_prose_median_p50_ms": 22.34,
+      "v060_m4_128k_matched_prose_median_p50_ms": 22.34,
       "m6_128k_gg0_3r_median_p50_ms": 23.254,
       "m4_128k_b1700_best_p50_ms": 19.569,
       "m4_128k_probe_best_p50_ms": 19.429,
-      "m4_128k_helios_interstep_residual_ms": 0.781,
+      "m4_128k_host_runtime_interstep_residual_ms": 0.781,
       "m4_128k_projected_with_m2_op2_closed_loop_ms": 18.907,
       "gate_m4_128k_paired_median_le_19_45ms_pass": false,
       "gate_m4_128k_probe_and_op2_closed_loop_le_19_45ms_pass": true,
-      "gate_m4_128k_paired_beats_v29_pass": true,
+      "gate_m4_128k_paired_beats_v060_pass": true,
       "pass_strict_e2e_paired_median": false,
       "pass_with_op2_closed_loop_attribution": true
     },
@@ -1030,8 +1030,8 @@
         "hugepages_total": 0,
         "hot_slot_vmm_evictions": 0
       },
-      "v29_base_M4": {
-        "tag": "v29_base",
+      "v060_base_M4": {
+        "tag": "v060_base",
         "target_M": 4,
         "hot_slots": 61,
         "prestash_k": 6,
@@ -1141,8 +1141,8 @@
         "hugepages_total": 0,
         "hot_slot_vmm_evictions": 0
       },
-      "v29_base_M6": {
-        "tag": "v29_base",
+      "v060_base_M6": {
+        "tag": "v060_base",
         "target_M": 6,
         "hot_slots": 61,
         "prestash_k": 6,
@@ -1439,8 +1439,8 @@
         "hugepages_total": 0,
         "hot_slot_vmm_evictions": 0
       },
-      "v29_base_M4_6r": {
-        "tag": "v29_base",
+      "v060_base_M4_6r": {
+        "tag": "v060_base",
         "target_M": 4,
         "hot_slots": 61,
         "prestash_k": 6,
@@ -1846,8 +1846,8 @@
         "hugepages_total": 0,
         "hot_slot_vmm_evictions": 0
       },
-      "v29_base_M4": {
-        "tag": "v29_base",
+      "v060_base_M4": {
+        "tag": "v060_base",
         "target_M": 4,
         "hot_slots": 61,
         "prestash_k": 6,
@@ -1956,8 +1956,8 @@
         "hugepages_total": 0,
         "hot_slot_vmm_evictions": 0
       },
-      "v29_base_M6": {
-        "tag": "v29_base",
+      "v060_base_M6": {
+        "tag": "v060_base",
         "target_M": 6,
         "hot_slots": 61,
         "prestash_k": 6,
@@ -2207,8 +2207,8 @@
         "hugepages_total": 0,
         "hot_slot_vmm_evictions": 0
       },
-      "v29_base_M4": {
-        "tag": "v29_base",
+      "v060_base_M4": {
+        "tag": "v060_base",
         "target_M": 4,
         "hot_slots": 61,
         "prestash_k": 6,
@@ -2663,7 +2663,7 @@
     "swap_free_kb": 75063964,
     "swap_used_kb": 433492,
     "temp_mounts_remaining": 0,
-    "v29_production_mounts_intact_count": 2,
+    "v060_production_mounts_intact_count": 2,
     "tmp_m2_export_removed": true,
     "tmp_nsys_removed": true,
     "storage_cold1_free_gib": 437.19,

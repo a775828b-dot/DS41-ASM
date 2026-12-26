@@ -5,7 +5,7 @@
 - **执行 Agent 施工交接与审核门禁手册**：[`08-EXECUTION-HANDOFF-AND-REVIEW-GATES.md`](08-EXECUTION-HANDOFF-AND-REVIEW-GATES.md)
 - **测试平台与运行条件（`meta`）**：
   - **硬件**：单卡 `NVIDIA RTX PRO 5000 Blackwell`（`73,415 MiB GDDR7`、`110 SMs`、`300 W TDP`、`SM 12.0a`、驱动 `595.112.07`）+ 双路 `AMD EPYC 9334`（`64C / 128T`、`8 NUMA / NPS4`、`DDR5-4800`）+ `2× Intel Optane P5800X` + `4× PCIe 5.0 NVMe SSD`；
-  - **引擎与权重**：只读挂载现役生产基线引擎（`v0.6.0 / v29 Core`）、`SGLang` 官方参考路径及真实 `DeepSeek-V4.1-Flash` 主干与 3 层 `DSpark` 草稿权重（含 `s2b` `0-ULP` 专家池与双傲腾 Engram 表）；
+  - **引擎与权重**：只读挂载现役生产基线引擎（`v0.6.0 baseline Core`）、`SGLang` 官方参考路径及真实 `DeepSeek-V4.1-Flash` 主干与 3 层 `DSpark` 草稿权重（含 `s2b` `0-ULP` 专家池与双傲腾 Engram 表）；
   - **采集口径**：独占空机（零旁路负载），输出稳态 `p50 / p95 / p99` 与样本量，全部 `15` 项均为真实引擎、真实权重、真实语料流量实测（`"synthetic": false`）；测试完毕后全机 `128` 逻辑核已 100% 恢复 `schedutil` 与 `pm_qos_resume_latency_us = n/a`（空闲显存 `2 MiB`、`HugePages_Total = 0`、`Swap` 增量 `0 B`）。
 
 ---

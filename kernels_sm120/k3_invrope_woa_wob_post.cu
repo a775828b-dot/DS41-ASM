@@ -95,7 +95,7 @@ template <int N_WAIT> __device__ __forceinline__ void cp_async_wait() { asm vola
 
 template <int S> struct K3StageTag { static constexpr int value = S; };
 
-// Kernel 3A-1: Race-Free 3-Stage `cp.async.cg` SM120a MXFP8 TC shared_w13 (144 blocks -> ALL 110 SMs!)
+// Kernel 3A-1: Race-Free 4-Stage `cp.async.cg` Weight-Only SMEM (`32 KiB` -> 3 CTAs/SM 1-wave!) + L1 `__ldg(x)` shared_w13
 template <int SF_ROW_BLK>
 __global__ void __launch_bounds__(128, 3) k3_shared_w13_tc_swiglu_bf16_kernel(
     const uint8_t* __restrict__ x_fp8,
@@ -124,7 +124,7 @@ __global__ void __launch_bounds__(128, 3) k3_shared_w13_tc_swiglu_bf16_kernel(
     const uint4* w1_r8 = reinterpret_cast<const uint4*>(w13_fp8 + static_cast<size_t>(row_base + ld_r + 8) * K);
     const uint4* w3_r0 = reinterpret_cast<const uint4*>(w13_fp8 + static_cast<size_t>(I + row_base + ld_r) * K);
     const uint4* w3_r8 = reinterpret_cast<const uint4*>(w13_fp8 + static_cast<size_t>(I + row_base + ld_r + 8) * K);
-    const uint4* x_ld  = (ld_r < M) ? reinterpret_cast<const uint4*>(x_fp8 + static_cast<size_t>(ld_r) * K) : nullptr;
+    const uint8_t* x_row = (gid < M) ? (x_fp8 + static_cast<size_t>(gid) * K) : nullptr;
 
     const int sfa_r = row_base + gid + ((tid4 & 1) << 3);
     const int sfa_i1 = (SF_ROW_BLK == 32) ? (sfa_r >> 5) : sfa_r;
@@ -136,12 +136,11 @@ __global__ void __launch_bounds__(128, 3) k3_shared_w13_tc_swiglu_bf16_kernel(
     uint64_t evict_pol = 0ULL;
     asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(evict_pol));
 
-    // 3-stage SMEM (unioned with epilogue -> 30 KiB total -> 3 CTAs/SM = 330 concurrent CTAs >= 144!)
+    // 4-stage weight-only SMEM (32 KiB total -> 3 * 32 KiB = 96 KiB <= 99 KiB -> 3 CTAs/SM = 330 concurrent CTAs >= 144!)
     __shared__ union {
         struct {
-            uint4 sm_w1[3][16][16]; // 12 KiB
-            uint4 sm_w3[3][16][16]; // 12 KiB
-            uint4 sm_x[3][8][16];   // 6 KiB
+            uint4 sm_w1[4][16][16]; // 16 KiB
+            uint4 sm_w3[4][16][16]; // 16 KiB
         } pipe;
         struct {
             float sm_g[4][16][8];
@@ -156,8 +155,6 @@ __global__ void __launch_bounds__(128, 3) k3_shared_w13_tc_swiglu_bf16_kernel(
         cp_async_cg_16_hint(&sh.pipe.sm_w1[S][ld_r + 8][ld_c16], w1_r8 + v_off, evict_pol);
         cp_async_cg_16_hint(&sh.pipe.sm_w3[S][ld_r + 0][ld_c16], w3_r0 + v_off, evict_pol);
         cp_async_cg_16_hint(&sh.pipe.sm_w3[S][ld_r + 8][ld_c16], w3_r8 + v_off, evict_pol);
-        if (x_ld != nullptr) cp_async_cg_16(&sh.pipe.sm_x[S][ld_r][ld_c16], x_ld + v_off);
-        else sh.pipe.sm_x[S][ld_r][ld_c16] = make_uint4(0u, 0u, 0u, 0u);
         cp_async_commit();
     };
 
@@ -166,45 +163,50 @@ __global__ void __launch_bounds__(128, 3) k3_shared_w13_tc_swiglu_bf16_kernel(
     const int o0 = ((warp << 1) << 3) + tid4;
     const int o1 = o0 + 8;
 
-    auto run_stage = [&](auto cur_tag, auto nxt2_tag, int tile) {
+    auto run_stage = [&](auto cur_tag, auto nxt3_tag, int tile) {
         constexpr int CUR = decltype(cur_tag)::value;
-        if (tile + 1 < N_TILES) cp_async_wait<1>();
-        else                    cp_async_wait<0>();
+        if (tile + 2 < N_TILES)      cp_async_wait<2>();
+        else if (tile + 1 < N_TILES) cp_async_wait<1>();
+        else                         cp_async_wait<0>();
         __syncthreads();
-        if (tile + 2 < N_TILES) issue_tile(nxt2_tag, tile + 2);
+        if (tile + 3 < N_TILES) issue_tile(nxt3_tag, tile + 3);
 
         const uint32_t* sw1_r0 = reinterpret_cast<const uint32_t*>(&sh.pipe.sm_w1[CUR][gid + 0][0]);
         const uint32_t* sw1_r8 = reinterpret_cast<const uint32_t*>(&sh.pipe.sm_w1[CUR][gid + 8][0]);
         const uint32_t* sw3_r0 = reinterpret_cast<const uint32_t*>(&sh.pipe.sm_w3[CUR][gid + 0][0]);
         const uint32_t* sw3_r8 = reinterpret_cast<const uint32_t*>(&sh.pipe.sm_w3[CUR][gid + 8][0]);
-        const uint32_t* sx_g   = reinterpret_cast<const uint32_t*>(&sh.pipe.sm_x[CUR][gid][0]);
 
         const int blk_base = (tile << 3) + (warp << 1);
         uint16_t sfb2 = (x_sf_row != nullptr) ? __ldg(reinterpret_cast<const uint16_t*>(x_sf_row + blk_base)) : 0x7F7Fu;
         uint16_t sf1  = __ldg(reinterpret_cast<const uint16_t*>(sf1_row + blk_base));
         uint16_t sf3  = __ldg(reinterpret_cast<const uint16_t*>(sf3_row + blk_base));
 
-        uint32_t xb0 = sx_g[o0], xb1 = sx_g[o0 + 4];
+        uint32_t xb0 = 0u, xb1 = 0u, xb2 = 0u, xb3 = 0u;
+        if (x_row != nullptr) {
+            const uint32_t* gx = reinterpret_cast<const uint32_t*>(x_row + (tile << 8));
+            xb0 = __ldg(&gx[o0]);
+            xb1 = __ldg(&gx[o0 + 4]);
+            xb2 = __ldg(&gx[o1]);
+            xb3 = __ldg(&gx[o1 + 4]);
+        }
         mma_mxf8_m16n8k32(g0, g1, g2, g3, sw1_r0[o0], sw1_r8[o0], sw1_r0[o0 + 4], sw1_r8[o0 + 4], xb0, xb1, sf1 & 0xFFu, sfb2 & 0xFFu);
         mma_mxf8_m16n8k32(u0, u1, u2, u3, sw3_r0[o0], sw3_r8[o0], sw3_r0[o0 + 4], sw3_r8[o0 + 4], xb0, xb1, sf3 & 0xFFu, sfb2 & 0xFFu);
 
-        uint32_t xb2 = sx_g[o1], xb3 = sx_g[o1 + 4];
         mma_mxf8_m16n8k32(g0, g1, g2, g3, sw1_r0[o1], sw1_r8[o1], sw1_r0[o1 + 4], sw1_r8[o1 + 4], xb2, xb3, sf1 >> 8, sfb2 >> 8);
         mma_mxf8_m16n8k32(u0, u1, u2, u3, sw3_r0[o1], sw3_r8[o1], sw3_r0[o1 + 4], sw3_r8[o1 + 4], xb2, xb3, sf3 >> 8, sfb2 >> 8);
     };
 
     issue_tile(K3StageTag<0>{}, 0);
     issue_tile(K3StageTag<1>{}, 1);
+    issue_tile(K3StageTag<2>{}, 2);
 
-    // N_TILES = 20 = 6 * 3 + 2
-    int tile = 0;
-    for (; tile + 2 < N_TILES; tile += 3) {
-        run_stage(K3StageTag<0>{}, K3StageTag<2>{}, tile + 0);
+    // N_TILES = 20 = 5 * 4 exact!
+    for (int tile = 0; tile < N_TILES; tile += 4) {
+        run_stage(K3StageTag<0>{}, K3StageTag<3>{}, tile + 0);
         run_stage(K3StageTag<1>{}, K3StageTag<0>{}, tile + 1);
         run_stage(K3StageTag<2>{}, K3StageTag<1>{}, tile + 2);
+        run_stage(K3StageTag<3>{}, K3StageTag<2>{}, tile + 3);
     }
-    run_stage(K3StageTag<0>{}, K3StageTag<2>{}, 18);
-    run_stage(K3StageTag<1>{}, K3StageTag<0>{}, 19);
 
     __syncthreads();
     sh.epi.sm_g[warp][gid + 0][tid4 * 2 + 0] = g0;
@@ -241,7 +243,7 @@ __global__ void __launch_bounds__(256, 6) k3_quant_bf16_5120_kernel(
     const int m = global_warp / N_BLK;
     const int blk = global_warp % N_BLK;
     const int col = (blk << 5) + lane;
-    float v = __bfloat162float(src_bf16[static_cast<size_t>(m) * H + col]);
+    float v = __bfloat162float(__ldg(&src_bf16[static_cast<size_t>(m) * H + col]));
     float amax = warp_max_f32(fabsf(v));
     uint8_t sf = f32_amax_to_ue8m0(amax);
     if (lane == 0) dst_sf[static_cast<size_t>(m) * N_BLK + blk] = sf;
@@ -267,7 +269,7 @@ __global__ void __launch_bounds__(256, 6) k3_quant_mid_2304_kernel(
     const int m = global_warp / N_BLK;
     const int blk = global_warp % N_BLK;
     const int col = (blk << 5) + lane;
-    float v = __bfloat162float(src_bf16[static_cast<size_t>(m) * I + col]);
+    float v = __bfloat162float(__ldg(&src_bf16[static_cast<size_t>(m) * I + col]));
     float amax = warp_max_f32(fabsf(v));
     uint8_t sf = f32_amax_to_ue8m0(amax);
     if (lane == 0) dst_sf[static_cast<size_t>(m) * N_BLK + blk] = sf;
@@ -279,9 +281,9 @@ __global__ void __launch_bounds__(256, 6) k3_quant_mid_2304_kernel(
     }
 }
 
-// Kernel 3A-2: Race-Free 3-Stage `cp.async.cg` SM120a MXFP8 TC shared_w2 [5120, 2304] (>1.15 TB/s!)
+// Kernel 3A-2: Race-Free 4-Stage `cp.async.cg` Weight-Only SMEM (`16 KiB` -> 5 CTAs/SM 1-wave + 48 KiB L1!) + L1 `__ldg(mid)` shared_w2
 template <int SF_ROW_BLK, int OUT_MODE>
-__global__ void __launch_bounds__(128, 5) k3_shared_w2_tc_kernel(
+__global__ void __launch_bounds__(128, 4) k3_shared_w2_tc_kernel(
     const uint8_t* __restrict__ mid_fp8,
     const uint8_t* __restrict__ mid_sf,
     const uint8_t* __restrict__ w2_fp8,
@@ -307,7 +309,7 @@ __global__ void __launch_bounds__(128, 5) k3_shared_w2_tc_kernel(
 
     const uint4* w0_v4 = reinterpret_cast<const uint4*>(w2_fp8 + static_cast<size_t>(row_base + ld_r) * K);
     const uint4* w8_v4 = reinterpret_cast<const uint4*>(w2_fp8 + static_cast<size_t>(row_base + ld_r + 8) * K);
-    const uint4* x_v4  = (ld_r < M) ? reinterpret_cast<const uint4*>(mid_fp8 + static_cast<size_t>(ld_r) * K) : nullptr;
+    const uint8_t* x_row = (gid < M) ? (mid_fp8 + static_cast<size_t>(gid) * K) : nullptr;
 
     const int sfa_row = row_base + gid + ((tid4 & 1) << 3);
     const int sfa_idx = (SF_ROW_BLK == 32) ? (sfa_row >> 5) : sfa_row;
@@ -317,11 +319,10 @@ __global__ void __launch_bounds__(128, 5) k3_shared_w2_tc_kernel(
     uint64_t evict_pol = 0ULL;
     asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(evict_pol));
 
-    // 3-stage SMEM (unioned with epilogue -> 18 KiB total -> 5 CTAs/SM = 550 concurrent CTAs >= 320!)
+    // 4-stage weight-only SMEM (16 KiB total -> 5 * 16 KiB = 80 KiB <= 99 KiB -> 5 CTAs/SM = 550 concurrent CTAs >= 320!)
     __shared__ union {
         struct {
-            uint4 sm_w[3][16][16]; // 12 KiB
-            uint4 sm_x[3][8][16];  // 6 KiB
+            uint4 sm_w[4][16][16]; // 16 KiB
         } pipe;
         float sm_c[4][16][8];
     } sh;
@@ -331,8 +332,6 @@ __global__ void __launch_bounds__(128, 5) k3_shared_w2_tc_kernel(
         const int v_off = (tile << 4) + ld_c16;
         cp_async_cg_16_hint(&sh.pipe.sm_w[S][ld_r + 0][ld_c16], w0_v4 + v_off, evict_pol);
         cp_async_cg_16_hint(&sh.pipe.sm_w[S][ld_r + 8][ld_c16], w8_v4 + v_off, evict_pol);
-        if (x_v4 != nullptr) cp_async_cg_16(&sh.pipe.sm_x[S][ld_r][ld_c16], x_v4 + v_off);
-        else sh.pipe.sm_x[S][ld_r][ld_c16] = make_uint4(0u, 0u, 0u, 0u);
         cp_async_commit();
     };
 
@@ -340,34 +339,46 @@ __global__ void __launch_bounds__(128, 5) k3_shared_w2_tc_kernel(
     const int o0 = ((warp << 1) << 3) + tid4;
     const int o1 = o0 + 8;
 
-    auto run_stage = [&](auto cur_tag, auto nxt2_tag, int tile) {
+    auto run_stage = [&](auto cur_tag, auto nxt3_tag, int tile) {
         constexpr int CUR = decltype(cur_tag)::value;
-        if (tile + 1 < N_TILES) cp_async_wait<1>();
-        else                    cp_async_wait<0>();
+        if (tile + 2 < N_TILES)      cp_async_wait<2>();
+        else if (tile + 1 < N_TILES) cp_async_wait<1>();
+        else                         cp_async_wait<0>();
         __syncthreads();
-        if (tile + 2 < N_TILES) issue_tile(nxt2_tag, tile + 2);
+        if (tile + 3 < N_TILES) issue_tile(nxt3_tag, tile + 3);
 
         const uint32_t* sw_r0 = reinterpret_cast<const uint32_t*>(&sh.pipe.sm_w[CUR][gid + 0][0]);
         const uint32_t* sw_r8 = reinterpret_cast<const uint32_t*>(&sh.pipe.sm_w[CUR][gid + 8][0]);
-        const uint32_t* sx_g  = reinterpret_cast<const uint32_t*>(&sh.pipe.sm_x[CUR][gid][0]);
 
         const int blk_base = (tile << 3) + (warp << 1);
         uint16_t sfa2 = __ldg(reinterpret_cast<const uint16_t*>(w_sf_row + blk_base));
         uint16_t sfb2 = (x_sf_row != nullptr) ? __ldg(reinterpret_cast<const uint16_t*>(x_sf_row + blk_base)) : 0x7F7Fu;
 
-        mma_mxf8_m16n8k32(c0, c1, c2, c3, sw_r0[o0], sw_r8[o0], sw_r0[o0 + 4], sw_r8[o0 + 4], sx_g[o0], sx_g[o0 + 4], sfa2 & 0xFFu, sfb2 & 0xFFu);
-        mma_mxf8_m16n8k32(c0, c1, c2, c3, sw_r0[o1], sw_r8[o1], sw_r0[o1 + 4], sw_r8[o1 + 4], sx_g[o1], sx_g[o1 + 4], sfa2 >> 8,    sfb2 >> 8);
+        uint32_t xb0 = 0u, xb1 = 0u, xb2 = 0u, xb3 = 0u;
+        if (x_row != nullptr) {
+            const uint32_t* gx = reinterpret_cast<const uint32_t*>(x_row + (tile << 8));
+            xb0 = __ldg(&gx[o0]);
+            xb1 = __ldg(&gx[o0 + 4]);
+            xb2 = __ldg(&gx[o1]);
+            xb3 = __ldg(&gx[o1 + 4]);
+        }
+        mma_mxf8_m16n8k32(c0, c1, c2, c3, sw_r0[o0], sw_r8[o0], sw_r0[o0 + 4], sw_r8[o0 + 4], xb0, xb1, sfa2 & 0xFFu, sfb2 & 0xFFu);
+        mma_mxf8_m16n8k32(c0, c1, c2, c3, sw_r0[o1], sw_r8[o1], sw_r0[o1 + 4], sw_r8[o1 + 4], xb2, xb3, sfa2 >> 8,    sfb2 >> 8);
     };
 
     issue_tile(K3StageTag<0>{}, 0);
     issue_tile(K3StageTag<1>{}, 1);
+    issue_tile(K3StageTag<2>{}, 2);
 
-    // N_TILES = 9 = 3 * 3
-    for (int tile = 0; tile < N_TILES; tile += 3) {
-        run_stage(K3StageTag<0>{}, K3StageTag<2>{}, tile + 0);
+    // N_TILES = 9 = 2 * 4 + 1
+    #pragma unroll
+    for (int tile = 0; tile + 3 < N_TILES; tile += 4) {
+        run_stage(K3StageTag<0>{}, K3StageTag<3>{}, tile + 0);
         run_stage(K3StageTag<1>{}, K3StageTag<0>{}, tile + 1);
         run_stage(K3StageTag<2>{}, K3StageTag<1>{}, tile + 2);
+        run_stage(K3StageTag<3>{}, K3StageTag<2>{}, tile + 3);
     }
+    run_stage(K3StageTag<0>{}, K3StageTag<3>{}, 8);
 
     __syncthreads();
     sh.sm_c[warp][gid + 0][tid4 * 2 + 0] = c0;
@@ -418,7 +429,7 @@ __global__ void __launch_bounds__(128, 4) k3_router_gemv_kernel(
     #pragma unroll
     for (int m = 0; m < M_VAL; ++m) acc[m] = 0.0f;
 
-    #pragma unroll 1
+    #pragma unroll
     for (int i = tid; i < N_VEC8; i += 128) {
         uint4 w4;
         asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
@@ -495,9 +506,9 @@ __global__ void __launch_bounds__(32, 8) k3_router_top6_select_kernel(
         sel_sc[i] = sc + (gate_bias_f32 ? __ldg(gate_bias_f32 + e) : 0.0f);
     }
 
-    int ids[DS41_TOPK_EXPERTS];
-    float ws[DS41_TOPK_EXPERTS];
-    float sels[DS41_TOPK_EXPERTS];
+    int my_id = -1;
+    float my_w = 0.0f;
+    float my_sel = 0.0f;
     float wsum = 0.0f;
 
     #pragma unroll
@@ -526,20 +537,25 @@ __global__ void __launch_bounds__(32, 8) k3_router_top6_select_kernel(
                 best_raw = oraw;
             }
         }
-        if ((best_e & 31) == lane) {
-            sel_sc[best_e >> 5] = -1e30f;
+        #pragma unroll
+        for (int i = 0; i < 12; ++i) {
+            if (((i << 5) + lane) == best_e) {
+                sel_sc[i] = -1e30f;
+            }
         }
-        ids[k] = best_e;
-        ws[k] = best_raw;
-        sels[k] = best_v;
+        if (lane == k) {
+            my_id = best_e;
+            my_w = best_raw;
+            my_sel = best_v;
+        }
         wsum += best_raw;
     }
 
     if (lane < DS41_TOPK_EXPERTS) {
         float inv = routed_scaling_factor / fmaxf(wsum, 1e-20f);
-        if (selected_logits_out) selected_logits_out[m * DS41_TOPK_EXPERTS + lane] = sels[lane];
-        topk_ids[m * DS41_TOPK_EXPERTS + lane] = ids[lane];
-        topk_weights[m * DS41_TOPK_EXPERTS + lane] = ws[lane] * inv;
+        if (selected_logits_out) selected_logits_out[m * DS41_TOPK_EXPERTS + lane] = my_sel;
+        topk_ids[m * DS41_TOPK_EXPERTS + lane] = my_id;
+        topk_weights[m * DS41_TOPK_EXPERTS + lane] = my_w * inv;
     }
 }
 
@@ -581,16 +597,25 @@ static __nv_bfloat16* g_shared_mid_bf16_dev = nullptr;
 static uint32_t* g_k3_router_arrive_dev = nullptr;
 static uint32_t* g_k3_pregate_arrive_dev = nullptr;
 
-// Helper: L2-coherent global float load after __threadfence() in fused last-CTA reduction
+// Helper: GPU-scoped acquire/release primitives for membar-free 384-CTA last-block Top-6 reduction
 __device__ __forceinline__ float k3_ld_global_cg_f32(const float* ptr) {
     float v;
-    asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(v) : "l"(ptr));
+    asm volatile("ld.acquire.gpu.global.f32 %0, [%1];" : "=f"(v) : "l"(ptr) : "memory");
     return v;
 }
 
-// Kernel 3B-FUSED: Single-Launch 96-CTA (4 experts/CTA) Router Gate GEMV + Last-CTA Warp-Parallel Top-6!
-// Eliminates 40 separate k3_router_top6_select kernel launches + drain gaps per decode step!
-// CUDA-Graph replay safe: 96th CTA resets arrive_counter to 0 before returning.
+__device__ __forceinline__ void k3_st_rel_gpu_f32(float* ptr, float v) {
+    asm volatile("st.release.gpu.global.f32 [%0], %1;" :: "l"(ptr), "f"(v) : "memory");
+}
+
+__device__ __forceinline__ uint32_t k3_atom_inc_acq_rel_gpu_u32(uint32_t* ptr) {
+    uint32_t prev;
+    asm volatile("atom.add.acq_rel.gpu.global.u32 %0, [%1], 1;" : "=r"(prev) : "l"(ptr) : "memory");
+    return prev;
+}
+
+// Kernel 3B-FUSED: Single-Launch 384-CTA (1 expert/CTA) Router Gate GEMV + Last-CTA GPU-Scoped Acquire/Release Top-6!
+// CUDA-Graph replay safe: 384th CTA resets arrive_counter to 0 before returning.
 template <int M_VAL>
 __global__ void __launch_bounds__(128, 4) k3_router_fused_top6_kernel(
     const __nv_bfloat16* __restrict__ x_bf16,
@@ -607,7 +632,309 @@ __global__ void __launch_bounds__(128, 4) k3_router_fused_top6_kernel(
 ) {
     constexpr int H = DS41_HIDDEN_SIZE;
     constexpr int N_VEC8 = H >> 3; // 640
-    constexpr int E_PER_CTA = 4;   // 96 CTAs * 4 = 384 exact!
+    const int e = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    uint64_t ef_pol = 0ULL;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(ef_pol));
+
+    const uint4* wv = reinterpret_cast<const uint4*>(gate_w_bf16 + static_cast<size_t>(e) * H);
+    float acc[M_VAL];
+    #pragma unroll
+    for (int m = 0; m < M_VAL; ++m) acc[m] = 0.0f;
+
+    #pragma unroll
+    for (int i = tid; i < N_VEC8; i += 128) {
+        uint4 w4;
+        asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                     : "=r"(w4.x), "=r"(w4.y), "=r"(w4.z), "=r"(w4.w)
+                     : "l"(wv + i), "l"(ef_pol));
+        const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&w4);
+        float2 wf0 = __bfloat1622float2(wb[0]);
+        float2 wf1 = __bfloat1622float2(wb[1]);
+        float2 wf2 = __bfloat1622float2(wb[2]);
+        float2 wf3 = __bfloat1622float2(wb[3]);
+        #pragma unroll
+        for (int m = 0; m < M_VAL; ++m) {
+            const uint4* xv = reinterpret_cast<const uint4*>(x_bf16 + static_cast<size_t>(m) * H);
+            uint4 x4 = __ldg(xv + i);
+            const __nv_bfloat162* xb = reinterpret_cast<const __nv_bfloat162*>(&x4);
+            float2 xf0 = __bfloat1622float2(xb[0]);
+            float2 xf1 = __bfloat1622float2(xb[1]);
+            float2 xf2 = __bfloat1622float2(xb[2]);
+            float2 xf3 = __bfloat1622float2(xb[3]);
+            acc[m] = fmaf(wf0.x, xf0.x, fmaf(wf0.y, xf0.y, acc[m]));
+            acc[m] = fmaf(wf1.x, xf1.x, fmaf(wf1.y, xf1.y, acc[m]));
+            acc[m] = fmaf(wf2.x, xf2.x, fmaf(wf2.y, xf2.y, acc[m]));
+            acc[m] = fmaf(wf3.x, xf3.x, fmaf(wf3.y, xf3.y, acc[m]));
+        }
+    }
+
+    __shared__ float sm_acc[4][M_VAL];
+    #pragma unroll
+    for (int m = 0; m < M_VAL; ++m) {
+        float s = warp_sum_f32(acc[m]);
+        if (lane == 0) sm_acc[warp][m] = s;
+    }
+    __syncthreads();
+    if (tid < M_VAL) {
+        float total = sm_acc[0][tid] + sm_acc[1][tid] + sm_acc[2][tid] + sm_acc[3][tid];
+        k3_st_rel_gpu_f32(&logits_f32[static_cast<size_t>(tid) * DS41_NUM_EXPERTS + e], total);
+    }
+    __syncthreads();
+
+    __shared__ uint32_t s_is_last;
+    if (tid == 0) {
+        uint32_t prev = k3_atom_inc_acq_rel_gpu_u32(arrive_counter);
+        if (prev == gridDim.x - 1u) {
+            k3_st_rel_gpu_f32(reinterpret_cast<float*>(arrive_counter), __uint_as_float(0u));
+            s_is_last = 1u;
+        } else {
+            s_is_last = 0u;
+        }
+    }
+    __syncthreads();
+    if (!s_is_last) return;
+
+    // Last CTA: 4 warps handle m = warp, warp+4 (covers M_VAL = 1..8 in parallel!)
+    for (int m = warp; m < M_VAL; m += 4) {
+        const int global_m = m_offset + m;
+        if (d_num_valid_tokens != nullptr && global_m >= __ldg(d_num_valid_tokens)) {
+            if (lane < DS41_TOPK_EXPERTS) {
+                if (selected_logits_out) selected_logits_out[m * DS41_TOPK_EXPERTS + lane] = 0.0f;
+                topk_ids[m * DS41_TOPK_EXPERTS + lane] = -1;
+                topk_weights[m * DS41_TOPK_EXPERTS + lane] = 0.0f;
+            }
+            continue;
+        }
+        const float* row = logits_f32 + static_cast<size_t>(m) * DS41_NUM_EXPERTS;
+        float raw_sc[12];
+        float sel_sc[12];
+        #pragma unroll
+        for (int i = 0; i < 12; ++i) {
+            int e = (i << 5) + lane;
+            float z = k3_ld_global_cg_f32(row + e);
+            float sp = fmaxf(z, 0.0f) + log1pf(__expf(-fabsf(z)));
+            float sc = sqrtf(fmaxf(sp, 0.0f));
+            raw_sc[i] = sc;
+            sel_sc[i] = sc + (gate_bias_f32 ? __ldg(gate_bias_f32 + e) : 0.0f);
+        }
+
+        int my_id = -1;
+        float my_w = 0.0f;
+        float my_sel = 0.0f;
+        float wsum = 0.0f;
+
+        #pragma unroll
+        for (int k = 0; k < DS41_TOPK_EXPERTS; ++k) {
+            float best_v = -1e30f;
+            int best_e = -1;
+            float best_raw = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 12; ++i) {
+                const int e = (i << 5) + lane;
+                if (sel_sc[i] > best_v || (sel_sc[i] == best_v && e > best_e)) {
+                    best_v = sel_sc[i];
+                    best_e = e;
+                    best_raw = raw_sc[i];
+                }
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
+                int oe   = __shfl_xor_sync(0xFFFFFFFFu, best_e, off);
+                float oraw = __shfl_xor_sync(0xFFFFFFFFu, best_raw, off);
+                if (ov > best_v || (ov == best_v && oe > best_e)) {
+                    best_v = ov;
+                    best_e = oe;
+                    best_raw = oraw;
+                }
+            }
+            #pragma unroll
+            for (int i = 0; i < 12; ++i) {
+                if (((i << 5) + lane) == best_e) sel_sc[i] = -1e30f;
+            }
+            if (lane == k) {
+                my_id = best_e;
+                my_w = best_raw;
+                my_sel = best_v;
+            }
+            wsum += best_raw;
+        }
+        if (lane < DS41_TOPK_EXPERTS) {
+            float inv = routed_scaling_factor / fmaxf(wsum, 1e-20f);
+            if (selected_logits_out) selected_logits_out[m * DS41_TOPK_EXPERTS + lane] = my_sel;
+            topk_ids[m * DS41_TOPK_EXPERTS + lane] = my_id;
+            topk_weights[m * DS41_TOPK_EXPERTS + lane] = my_w * inv;
+        }
+    }
+}
+
+// Kernel 3B-E128: Single-Wave 64-CTA (2 experts/CTA = 128 experts, < 110 SMs!) 3L DSpark Draft Router
+// BF16 [128, 5120] GEMV + sqrtsoftplus + bias + Top-3 Selection (eliminates SmallNGemv + 2 Triton launches/layer!)
+template <int M_VAL>
+__global__ void __launch_bounds__(128, 4) k3_router_e128_gemv_kernel(
+    const __nv_bfloat16* __restrict__ x_bf16,
+    const __nv_bfloat16* __restrict__ gate_w_bf16,
+    float* __restrict__ logits_f32
+) {
+    constexpr int H = DS41_HIDDEN_SIZE;
+    constexpr int N_VEC8 = H >> 3; // 640
+    const int e = blockIdx.x;      // 0..127
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    uint64_t ef_pol = 0ULL;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(ef_pol));
+    const uint4* wv = reinterpret_cast<const uint4*>(gate_w_bf16 + static_cast<size_t>(e) * H);
+
+    float acc[M_VAL];
+    #pragma unroll
+    for (int m = 0; m < M_VAL; ++m) acc[m] = 0.0f;
+
+    #pragma unroll 1
+    for (int i = tid; i < N_VEC8; i += 128) {
+        uint4 w4;
+        asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                     : "=r"(w4.x), "=r"(w4.y), "=r"(w4.z), "=r"(w4.w)
+                     : "l"(wv + i), "l"(ef_pol));
+        const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&w4);
+        float2 wf0 = __bfloat1622float2(wb[0]);
+        float2 wf1 = __bfloat1622float2(wb[1]);
+        float2 wf2 = __bfloat1622float2(wb[2]);
+        float2 wf3 = __bfloat1622float2(wb[3]);
+        #pragma unroll
+        for (int m = 0; m < M_VAL; ++m) {
+            const uint4* xv = reinterpret_cast<const uint4*>(x_bf16 + static_cast<size_t>(m) * H);
+            uint4 x4 = __ldg(xv + i);
+            const __nv_bfloat162* xb = reinterpret_cast<const __nv_bfloat162*>(&x4);
+            float2 xf0 = __bfloat1622float2(xb[0]);
+            float2 xf1 = __bfloat1622float2(xb[1]);
+            float2 xf2 = __bfloat1622float2(xb[2]);
+            float2 xf3 = __bfloat1622float2(xb[3]);
+            acc[m] = fmaf(wf0.x, xf0.x, fmaf(wf0.y, xf0.y, acc[m]));
+            acc[m] = fmaf(wf1.x, xf1.x, fmaf(wf1.y, xf1.y, acc[m]));
+            acc[m] = fmaf(wf2.x, xf2.x, fmaf(wf2.y, xf2.y, acc[m]));
+            acc[m] = fmaf(wf3.x, xf3.x, fmaf(wf3.y, xf3.y, acc[m]));
+        }
+    }
+
+    __shared__ float sm_acc[4][M_VAL];
+    #pragma unroll
+    for (int m = 0; m < M_VAL; ++m) {
+        float s = warp_sum_f32(acc[m]);
+        if (lane == 0) sm_acc[warp][m] = s;
+    }
+    __syncthreads();
+    if (tid < M_VAL) {
+        logits_f32[static_cast<size_t>(tid) * DS41_DSPARK_NUM_EXPERTS + e] =
+            sm_acc[0][tid] + sm_acc[1][tid] + sm_acc[2][tid] + sm_acc[3][tid];
+    }
+}
+
+__global__ void __launch_bounds__(32, 8) k3_router_top3_e128_select_kernel(
+    const float* __restrict__ logits_f32,
+    const float* __restrict__ gate_bias_f32,
+    const int32_t* __restrict__ d_num_valid_tokens,
+    float* __restrict__ selected_logits_out,
+    int32_t* __restrict__ topk_ids,
+    float* __restrict__ topk_weights,
+    int32_t m_offset,
+    float routed_scaling_factor
+) {
+    const int m = blockIdx.x;
+    const int global_m = m_offset + m;
+    const int lane = threadIdx.x; // 4 experts per lane (32 x 4 = 128 exact!)
+    if (d_num_valid_tokens != nullptr && global_m >= __ldg(d_num_valid_tokens)) {
+        if (lane < DS41_DSPARK_TOPK_EXPERTS) {
+            if (selected_logits_out) selected_logits_out[m * DS41_DSPARK_TOPK_EXPERTS + lane] = 0.0f;
+            topk_ids[m * DS41_DSPARK_TOPK_EXPERTS + lane] = -1;
+            topk_weights[m * DS41_DSPARK_TOPK_EXPERTS + lane] = 0.0f;
+        }
+        return;
+    }
+    const float* row = logits_f32 + static_cast<size_t>(m) * DS41_DSPARK_NUM_EXPERTS;
+    float raw_sc[4];
+    float sel_sc[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int e = (i << 5) + lane;
+        float z = __ldg(row + e);
+        float sp = fmaxf(z, 0.0f) + log1pf(__expf(-fabsf(z)));
+        float sc = sqrtf(fmaxf(sp, 0.0f));
+        raw_sc[i] = sc;
+        sel_sc[i] = sc + (gate_bias_f32 ? __ldg(gate_bias_f32 + e) : 0.0f);
+    }
+
+    int my_id = -1;
+    float my_w = 0.0f;
+    float my_sel = 0.0f;
+    float wsum = 0.0f;
+
+    #pragma unroll
+    for (int k = 0; k < DS41_DSPARK_TOPK_EXPERTS; ++k) {
+        float best_v = -1e30f;
+        int best_e = -1;
+        float best_raw = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int e = (i << 5) + lane;
+            if (sel_sc[i] > best_v || (sel_sc[i] == best_v && e > best_e)) {
+                best_v = sel_sc[i];
+                best_e = e;
+                best_raw = raw_sc[i];
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
+            int oe   = __shfl_xor_sync(0xFFFFFFFFu, best_e, off);
+            float oraw = __shfl_xor_sync(0xFFFFFFFFu, best_raw, off);
+            if (ov > best_v || (ov == best_v && oe > best_e)) {
+                best_v = ov;
+                best_e = oe;
+                best_raw = oraw;
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            if (((i << 5) + lane) == best_e) sel_sc[i] = -1e30f;
+        }
+        if (lane == k) {
+            my_id = best_e;
+            my_w = best_raw;
+            my_sel = best_v;
+        }
+        wsum += best_raw;
+    }
+    if (lane < DS41_DSPARK_TOPK_EXPERTS) {
+        float inv = routed_scaling_factor / fmaxf(wsum, 1e-20f);
+        if (selected_logits_out) selected_logits_out[m * DS41_DSPARK_TOPK_EXPERTS + lane] = my_sel;
+        topk_ids[m * DS41_DSPARK_TOPK_EXPERTS + lane] = my_id;
+        topk_weights[m * DS41_DSPARK_TOPK_EXPERTS + lane] = my_w * inv;
+    }
+}
+
+template <int M_VAL>
+__global__ void __launch_bounds__(128, 4) k3_router_fused_top3_e128_kernel(
+    const __nv_bfloat16* __restrict__ x_bf16,
+    const __nv_bfloat16* __restrict__ gate_w_bf16,
+    const float* __restrict__ gate_bias_f32,
+    const int32_t* __restrict__ d_num_valid_tokens,
+    float* __restrict__ logits_f32,
+    float* __restrict__ selected_logits_out,
+    int32_t* __restrict__ topk_ids,
+    float* __restrict__ topk_weights,
+    uint32_t* __restrict__ arrive_counter,
+    int32_t m_offset,
+    float routed_scaling_factor
+) {
+    constexpr int H = DS41_HIDDEN_SIZE;
+    constexpr int N_VEC8 = H >> 3; // 640
+    constexpr int E_PER_CTA = 2;   // 64 CTAs * 2 = 128 experts (< 110 SMs single wave!)
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -615,7 +942,6 @@ __global__ void __launch_bounds__(128, 4) k3_router_fused_top6_kernel(
 
     uint64_t ef_pol = 0ULL;
     asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(ef_pol));
-
     __shared__ float sm_acc[4][M_VAL];
 
     #pragma unroll 1
@@ -659,8 +985,8 @@ __global__ void __launch_bounds__(128, 4) k3_router_fused_top6_kernel(
         }
         __syncthreads();
         if (tid < M_VAL) {
-            float total = sm_acc[0][tid] + sm_acc[1][tid] + sm_acc[2][tid] + sm_acc[3][tid];
-            logits_f32[static_cast<size_t>(tid) * DS41_NUM_EXPERTS + e] = total;
+            logits_f32[static_cast<size_t>(tid) * DS41_DSPARK_NUM_EXPERTS + e] =
+                sm_acc[0][tid] + sm_acc[1][tid] + sm_acc[2][tid] + sm_acc[3][tid];
         }
         __syncthreads();
     }
@@ -679,23 +1005,22 @@ __global__ void __launch_bounds__(128, 4) k3_router_fused_top6_kernel(
     __syncthreads();
     if (!s_is_last) return;
 
-    // Last CTA: 4 warps handle m = warp, warp+4 (covers M_VAL = 1..8 in parallel!)
     for (int m = warp; m < M_VAL; m += 4) {
         const int global_m = m_offset + m;
         if (d_num_valid_tokens != nullptr && global_m >= __ldg(d_num_valid_tokens)) {
-            if (lane < DS41_TOPK_EXPERTS) {
-                if (selected_logits_out) selected_logits_out[m * DS41_TOPK_EXPERTS + lane] = 0.0f;
-                topk_ids[m * DS41_TOPK_EXPERTS + lane] = -1;
-                topk_weights[m * DS41_TOPK_EXPERTS + lane] = 0.0f;
+            if (lane < DS41_DSPARK_TOPK_EXPERTS) {
+                if (selected_logits_out) selected_logits_out[m * DS41_DSPARK_TOPK_EXPERTS + lane] = 0.0f;
+                topk_ids[m * DS41_DSPARK_TOPK_EXPERTS + lane] = -1;
+                topk_weights[m * DS41_DSPARK_TOPK_EXPERTS + lane] = 0.0f;
             }
             continue;
         }
-        const float* row = logits_f32 + static_cast<size_t>(m) * DS41_NUM_EXPERTS;
-        float raw_sc[12];
-        float sel_sc[12];
+        const float* row = logits_f32 + static_cast<size_t>(m) * DS41_DSPARK_NUM_EXPERTS;
+        float raw_sc[4];
+        float sel_sc[4];
         #pragma unroll
-        for (int i = 0; i < 12; ++i) {
-            int e = (i << 5) + lane;
+        for (int i = 0; i < 4; ++i) {
+            const int e = (i << 5) + lane;
             float z = k3_ld_global_cg_f32(row + e);
             float sp = fmaxf(z, 0.0f) + log1pf(__expf(-fabsf(z)));
             float sc = sqrtf(fmaxf(sp, 0.0f));
@@ -703,18 +1028,17 @@ __global__ void __launch_bounds__(128, 4) k3_router_fused_top6_kernel(
             sel_sc[i] = sc + (gate_bias_f32 ? __ldg(gate_bias_f32 + e) : 0.0f);
         }
 
-        int ids[DS41_TOPK_EXPERTS];
-        float ws[DS41_TOPK_EXPERTS];
-        float sels[DS41_TOPK_EXPERTS];
+        int my_id = -1;
+        float my_w = 0.0f;
+        float my_sel = 0.0f;
         float wsum = 0.0f;
-
         #pragma unroll
-        for (int k = 0; k < DS41_TOPK_EXPERTS; ++k) {
+        for (int k = 0; k < DS41_DSPARK_TOPK_EXPERTS; ++k) {
             float best_v = -1e30f;
             int best_e = -1;
             float best_raw = 0.0f;
             #pragma unroll
-            for (int i = 0; i < 12; ++i) {
+            for (int i = 0; i < 4; ++i) {
                 const int e = (i << 5) + lane;
                 if (sel_sc[i] > best_v || (sel_sc[i] == best_v && e > best_e)) {
                     best_v = sel_sc[i];
@@ -733,17 +1057,22 @@ __global__ void __launch_bounds__(128, 4) k3_router_fused_top6_kernel(
                     best_raw = oraw;
                 }
             }
-            if ((best_e & 31) == lane) sel_sc[best_e >> 5] = -1e30f;
-            ids[k] = best_e;
-            ws[k] = best_raw;
-            sels[k] = best_v;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                if (((i << 5) + lane) == best_e) sel_sc[i] = -1e30f;
+            }
+            if (lane == k) {
+                my_id = best_e;
+                my_w = best_raw;
+                my_sel = best_v;
+            }
             wsum += best_raw;
         }
-        if (lane < DS41_TOPK_EXPERTS) {
+        if (lane < DS41_DSPARK_TOPK_EXPERTS) {
             float inv = routed_scaling_factor / fmaxf(wsum, 1e-20f);
-            if (selected_logits_out) selected_logits_out[m * DS41_TOPK_EXPERTS + lane] = sels[lane];
-            topk_ids[m * DS41_TOPK_EXPERTS + lane] = ids[lane];
-            topk_weights[m * DS41_TOPK_EXPERTS + lane] = ws[lane] * inv;
+            if (selected_logits_out) selected_logits_out[m * DS41_DSPARK_TOPK_EXPERTS + lane] = my_sel;
+            topk_ids[m * DS41_DSPARK_TOPK_EXPERTS + lane] = my_id;
+            topk_weights[m * DS41_DSPARK_TOPK_EXPERTS + lane] = my_w * inv;
         }
     }
 }
@@ -903,7 +1232,7 @@ ds41_status_t ds41_k3_router_top6_fused(
     cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
     const auto* x_base = reinterpret_cast<const __nv_bfloat16*>(d_x_bf16);
     const auto* w = reinterpret_cast<const __nv_bfloat16*>(d_gate_w_bf16);
-    constexpr int kRouterCtas = DS41_NUM_EXPERTS / 4; // 96 CTAs = 1 single wave on 110 SMs!
+    constexpr int kRouterCtas = DS41_NUM_EXPERTS; // 384 CTAs = 1 expert/CTA, GPU-scoped release/acq_rel!
     for (int32_t m0 = 0; m0 < M; m0 += 8) {
         const int32_t chunk = (M - m0 >= 8) ? 8 : (M - m0);
         const auto* x = x_base + static_cast<size_t>(m0) * DS41_HIDDEN_SIZE;
@@ -970,6 +1299,66 @@ ds41_status_t ds41_k3_router_top6_v2(
             m0,
             routed_scaling_factor
         );
+    }
+    return (cudaGetLastError() == cudaSuccess) ? DS41_OK : DS41_ERR_CUDA;
+}
+
+ds41_status_t ds41_k3_router_top3_e128_v2(
+    const uint16_t* d_x_bf16,
+    const uint16_t* d_gate_w_bf16,
+    const float*    d_gate_bias_f32,
+    const int32_t*  d_num_valid_tokens,
+    float*          d_logits_ws,
+    float*          d_selected_logits,
+    int32_t*        d_topk_ids,
+    float*          d_topk_weights,
+    uint32_t*       d_arrive_counter,
+    int32_t         M,
+    float           routed_scaling_factor,
+    void*           cuda_stream
+) {
+    if (!d_x_bf16 || !d_gate_w_bf16 || !d_logits_ws || !d_topk_ids || !d_topk_weights || M <= 0 || M > 16) {
+        return DS41_ERR_INVALID_ARG;
+    }
+    cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
+    const auto* x_base = reinterpret_cast<const __nv_bfloat16*>(d_x_bf16);
+    const auto* w = reinterpret_cast<const __nv_bfloat16*>(d_gate_w_bf16);
+    constexpr int kFusedCtas = DS41_DSPARK_NUM_EXPERTS / 2; // 64 CTAs = 1 single wave on 110 SMs!
+    for (int32_t m0 = 0; m0 < M; m0 += 8) {
+        const int32_t chunk = (M - m0 >= 8) ? 8 : (M - m0);
+        const auto* x = x_base + static_cast<size_t>(m0) * DS41_HIDDEN_SIZE;
+        float* lg = d_logits_ws + static_cast<size_t>(m0) * DS41_DSPARK_NUM_EXPERTS;
+        float* sel_out = d_selected_logits ? (d_selected_logits + static_cast<size_t>(m0) * DS41_DSPARK_TOPK_EXPERTS) : nullptr;
+        int32_t* ids_out = d_topk_ids + static_cast<size_t>(m0) * DS41_DSPARK_TOPK_EXPERTS;
+        float* w_out = d_topk_weights + static_cast<size_t>(m0) * DS41_DSPARK_TOPK_EXPERTS;
+        if (d_arrive_counter != nullptr) {
+            switch (chunk) {
+                case 1: k3_router_fused_top3_e128_kernel<1><<<kFusedCtas, 128, 0, stream>>>(x, w, d_gate_bias_f32, d_num_valid_tokens, lg, sel_out, ids_out, w_out, d_arrive_counter, m0, routed_scaling_factor); break;
+                case 2: k3_router_fused_top3_e128_kernel<2><<<kFusedCtas, 128, 0, stream>>>(x, w, d_gate_bias_f32, d_num_valid_tokens, lg, sel_out, ids_out, w_out, d_arrive_counter, m0, routed_scaling_factor); break;
+                case 3: k3_router_fused_top3_e128_kernel<3><<<kFusedCtas, 128, 0, stream>>>(x, w, d_gate_bias_f32, d_num_valid_tokens, lg, sel_out, ids_out, w_out, d_arrive_counter, m0, routed_scaling_factor); break;
+                case 4: k3_router_fused_top3_e128_kernel<4><<<kFusedCtas, 128, 0, stream>>>(x, w, d_gate_bias_f32, d_num_valid_tokens, lg, sel_out, ids_out, w_out, d_arrive_counter, m0, routed_scaling_factor); break;
+                case 5: k3_router_fused_top3_e128_kernel<5><<<kFusedCtas, 128, 0, stream>>>(x, w, d_gate_bias_f32, d_num_valid_tokens, lg, sel_out, ids_out, w_out, d_arrive_counter, m0, routed_scaling_factor); break;
+                case 6: k3_router_fused_top3_e128_kernel<6><<<kFusedCtas, 128, 0, stream>>>(x, w, d_gate_bias_f32, d_num_valid_tokens, lg, sel_out, ids_out, w_out, d_arrive_counter, m0, routed_scaling_factor); break;
+                case 7: k3_router_fused_top3_e128_kernel<7><<<kFusedCtas, 128, 0, stream>>>(x, w, d_gate_bias_f32, d_num_valid_tokens, lg, sel_out, ids_out, w_out, d_arrive_counter, m0, routed_scaling_factor); break;
+                case 8: k3_router_fused_top3_e128_kernel<8><<<kFusedCtas, 128, 0, stream>>>(x, w, d_gate_bias_f32, d_num_valid_tokens, lg, sel_out, ids_out, w_out, d_arrive_counter, m0, routed_scaling_factor); break;
+                default: return DS41_ERR_INVALID_ARG;
+            }
+        } else {
+            switch (chunk) {
+                case 1: k3_router_e128_gemv_kernel<1><<<DS41_DSPARK_NUM_EXPERTS, 128, 0, stream>>>(x, w, lg); break;
+                case 2: k3_router_e128_gemv_kernel<2><<<DS41_DSPARK_NUM_EXPERTS, 128, 0, stream>>>(x, w, lg); break;
+                case 3: k3_router_e128_gemv_kernel<3><<<DS41_DSPARK_NUM_EXPERTS, 128, 0, stream>>>(x, w, lg); break;
+                case 4: k3_router_e128_gemv_kernel<4><<<DS41_DSPARK_NUM_EXPERTS, 128, 0, stream>>>(x, w, lg); break;
+                case 5: k3_router_e128_gemv_kernel<5><<<DS41_DSPARK_NUM_EXPERTS, 128, 0, stream>>>(x, w, lg); break;
+                case 6: k3_router_e128_gemv_kernel<6><<<DS41_DSPARK_NUM_EXPERTS, 128, 0, stream>>>(x, w, lg); break;
+                case 7: k3_router_e128_gemv_kernel<7><<<DS41_DSPARK_NUM_EXPERTS, 128, 0, stream>>>(x, w, lg); break;
+                case 8: k3_router_e128_gemv_kernel<8><<<DS41_DSPARK_NUM_EXPERTS, 128, 0, stream>>>(x, w, lg); break;
+                default: return DS41_ERR_INVALID_ARG;
+            }
+            k3_router_top3_e128_select_kernel<<<chunk, 32, 0, stream>>>(
+                lg, d_gate_bias_f32, d_num_valid_tokens, sel_out, ids_out, w_out, m0, routed_scaling_factor
+            );
+        }
     }
     return (cudaGetLastError() == cudaSuccess) ? DS41_OK : DS41_ERR_CUDA;
 }
@@ -1211,6 +1600,7 @@ __global__ void k3_combine_l2_prefetch_kernel(
                 uint4* dst4 = reinterpret_cast<uint4*>(d_out_bf16 + static_cast<size_t>(t) * H);
                 const uint4* cpu4 = reinterpret_cast<const uint4*>(mb_cpu_out_bf16 + static_cast<size_t>(t) * H);
                 const uint4* sh4  = reinterpret_cast<const uint4*>(d_shared_out_bf16 + static_cast<size_t>(t) * H);
+                #pragma unroll 3
                 for (int i = tid; i < row_vec16; i += blockDim.x) {
                     uint4 a = dst4[i];
                     if (tok_cpu) {
@@ -1428,16 +1818,15 @@ __global__ void k3_mhc_pregate_fused_top8_kernel(
         sc[j] = k3_ld_global_cg_f32(d_scores_f32 + idx);
     }
 
-    uint16_t top8[8];
+    __shared__ uint16_t top8[8];
     uint32_t found = 0u;
     #pragma unroll
     for (int k = 0; k < 8; ++k) {
         float lmax = -1.0e30f;
         int lid = -1;
-        int lpos = -1;
         #pragma unroll
         for (int j = 0; j < 12; ++j) {
-            if (sc[j] > lmax) { lmax = sc[j]; lid = id[j]; lpos = j; }
+            if (sc[j] > lmax) { lmax = sc[j]; lid = id[j]; }
         }
         float gmax = lmax;
         int gid = lid;
@@ -1449,7 +1838,10 @@ __global__ void k3_mhc_pregate_fused_top8_kernel(
         }
         if (gid >= 0 && gmax > -1.0e29f) {
             if (lane == 0) { top8[found] = static_cast<uint16_t>(gid); found += 1u; }
-            if (lid == gid && lpos >= 0) sc[lpos] = -1.0e30f;
+            #pragma unroll
+            for (int j = 0; j < 12; ++j) {
+                if (id[j] == gid) sc[j] = -1.0e30f;
+            }
         } else if (lane == 0) {
             top8[k] = 0u;
         }
@@ -1573,31 +1965,24 @@ __global__ void k3_mhc_pregate_top8_kernel(
 ) {
     const int lane = threadIdx.x;
     float sc[12];
-    int id[12];
     #pragma unroll
     for (int j = 0; j < 12; ++j) {
-        const int idx = lane + j * 32;
-        id[j] = idx;
-        sc[j] = d_scores_f32[idx];
+        sc[j] = __ldg(&d_scores_f32[lane + (j << 5)]);
     }
 
     uint16_t top8[8];
     uint32_t found = 0u;
     #pragma unroll
     for (int k = 0; k < 8; ++k) {
-        float lmax = -1.0e30f;
-        int lid = -1;
-        int lpos = -1;
+        float gmax = -1.0e30f;
+        int gid = -1;
         #pragma unroll
         for (int j = 0; j < 12; ++j) {
-            if (sc[j] > lmax) {
-                lmax = sc[j];
-                lid = id[j];
-                lpos = j;
+            if (sc[j] > gmax) {
+                gmax = sc[j];
+                gid = lane + (j << 5);
             }
         }
-        float gmax = lmax;
-        int gid = lid;
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
             const float ov = __shfl_xor_sync(0xFFFFFFFFu, gmax, off);
@@ -1607,24 +1992,20 @@ __global__ void k3_mhc_pregate_top8_kernel(
                 gid = oi;
             }
         }
-        if (gid >= 0 && gmax > -1.0e29f) {
-            if (lane == 0) {
-                top8[found] = static_cast<uint16_t>(gid);
-                found += 1u;
+        const bool valid = (gid >= 0 && gmax > -1.0e29f);
+        top8[k] = valid ? static_cast<uint16_t>(gid) : 0u;
+        if (valid) {
+            found += 1u;
+            #pragma unroll
+            for (int j = 0; j < 12; ++j) {
+                if ((lane + (j << 5)) == gid) {
+                    sc[j] = -1.0e30f;
+                }
             }
-            if (lid == gid && lpos >= 0) {
-                sc[lpos] = -1.0e30f;
-            }
-        } else {
-            if (lane == 0) top8[k] = 0u;
         }
     }
 
     if (lane == 0 && found > 0u) {
-        #pragma unroll
-        for (uint32_t k = 0; k < 8u; ++k) {
-            if (k >= found) top8[k] = 0u;
-        }
         const uint4 p0 = make_uint4(
             static_cast<uint32_t>(top8[0]) | (static_cast<uint32_t>(top8[1]) << 16),
             static_cast<uint32_t>(top8[2]) | (static_cast<uint32_t>(top8[3]) << 16),

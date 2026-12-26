@@ -2565,6 +2565,393 @@ __global__ void k_k2_paged_finish_lo20_kernel(
 }
 
 // ============================================================================
+// M4a Single-CTA Fused Exact Top-K Radix Selection (1 launch replaces 4 launches:
+//   hist12 + find_hi12_and_clear + extract_hi12 + finish_lo20 -> -15 launches/step
+//   across all 4 Reindex layers & L20 Block-8 expansion, 17.4 KB SMEM, 0-ULP exact!)
+// ============================================================================
+__global__ void __launch_bounds__(256, 4) k_k2_paged_fused_select_single_cta_kernel(
+    const uint16_t* __restrict__ scores_hi16,
+    const uint16_t* __restrict__ scores_lo16,
+    uint32_t* __restrict__ eq_lo20_g,
+    int32_t* __restrict__ eq_id_g,
+    const int32_t* __restrict__ cache_lengths,
+    const int32_t* __restrict__ cand_in,
+    const int32_t* __restrict__ cand_in_len,
+    int32_t max_cand_in,
+    int32_t* __restrict__ out_idx,
+    int32_t out_stride,
+    int32_t* __restrict__ cand_out,
+    int32_t* __restrict__ cand_out_len,
+    int32_t max_cand_out,
+    int32_t q0,
+    int32_t row_stride,
+    int32_t max_items,
+    int32_t k_target,
+    int32_t len_mode
+) {
+    __shared__ union {
+        uint32_t h12[kHist12Bins]; // 16,384 B (Phases 1-2)
+        struct {
+            uint32_t h256[256];    // 1,024 B  (Phase 4)
+            int32_t  ties[2048];   // 8,192 B  (Phase 5)
+        } fin;
+    } s_u;
+    __shared__ uint32_t s_grp256[256];
+    __shared__ uint32_t s_hi12_th;
+    __shared__ uint32_t s_out_cnt;
+    __shared__ uint32_t s_eq_cnt;
+    __shared__ uint32_t s_overflow;
+    __shared__ uint32_t s_cwrite;
+    __shared__ uint32_t s_w16;
+
+    const int ms = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int N_kv = paged_item_count(cache_lengths, cand_in_len, q0 + ms, max_items, len_mode);
+    int32_t* out = out_idx + static_cast<size_t>((len_mode == 2) ? ms : (q0 + ms)) * out_stride;
+    const int32_t* crow = (len_mode == 1 && cand_in) ? (cand_in + static_cast<size_t>(q0 + ms) * max_cand_in) : nullptr;
+
+    if (N_kv <= k_target) {
+        for (int i = tid; i < k_target; i += 256) {
+            out[i] = (i < N_kv) ? (crow ? __ldg(&crow[i]) : i) : -1;
+        }
+        __syncthreads();
+    } else {
+        // Phase 1: 12-bit histogram in SMEM (zero global hist12 atomics / clear!)
+        uint4* sh4 = reinterpret_cast<uint4*>(s_u.h12);
+        const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) sh4[tid + i * 256] = z4;
+        if (tid == 0) {
+            s_out_cnt = 0u;
+            s_eq_cnt = 0u;
+            s_overflow = 0u;
+        }
+        __syncthreads();
+
+        const uint16_t* row_hi = scores_hi16 + static_cast<size_t>(ms) * row_stride;
+        const uint16_t* row_lo = scores_lo16 + static_cast<size_t>(ms) * row_stride;
+        const int e8 = N_kv & ~7;
+        const uint4* row8 = reinterpret_cast<const uint4*>(row_hi);
+        for (int i8 = tid; i8 < (e8 >> 3); i8 += 256) {
+            uint4 v = row8[i8];
+            atomicAdd(&s_u.h12[(v.x & 0xFFFFu) >> 4], 1u);
+            atomicAdd(&s_u.h12[v.x >> 20], 1u);
+            atomicAdd(&s_u.h12[(v.y & 0xFFFFu) >> 4], 1u);
+            atomicAdd(&s_u.h12[v.y >> 20], 1u);
+            atomicAdd(&s_u.h12[(v.z & 0xFFFFu) >> 4], 1u);
+            atomicAdd(&s_u.h12[v.z >> 20], 1u);
+            atomicAdd(&s_u.h12[(v.w & 0xFFFFu) >> 4], 1u);
+            atomicAdd(&s_u.h12[v.w >> 20], 1u);
+        }
+        if (e8 + tid < N_kv) {
+            atomicAdd(&s_u.h12[row_hi[e8 + tid] >> 4], 1u);
+        }
+        __syncthreads();
+
+        // Phase 2: Find 12-bit winning bin in SMEM
+        const uint4* g4 = reinterpret_cast<const uint4*>(s_u.h12 + tid * 16);
+        uint4 v0 = g4[0], v1 = g4[1], v2 = g4[2], v3 = g4[3];
+        s_grp256[tid] = (v0.x + v0.y + v0.z + v0.w) + (v1.x + v1.y + v1.z + v1.w) +
+                        (v2.x + v2.y + v2.z + v2.w) + (v3.x + v3.y + v3.z + v3.w);
+        __syncthreads();
+
+        uint32_t rem_hi = static_cast<uint32_t>(k_target);
+        uint32_t win8 = find_win_bin256_par(s_grp256, tid, static_cast<uint32_t>(k_target), rem_hi);
+        if (tid == 0) {
+            int acc = 0;
+            int rk = static_cast<int>(rem_hi);
+            uint32_t win4 = 0u;
+            for (int b = 15; b >= 0; --b) {
+                int c = static_cast<int>(s_u.h12[win8 * 16 + b]);
+                if (acc + c >= rk) {
+                    win4 = static_cast<uint32_t>(b);
+                    break;
+                }
+                acc += c;
+            }
+            s_hi12_th = (win8 << 4) | win4;
+        }
+        __syncthreads();
+
+        // Phase 3: Extract > hi12_th and == hi12_th
+        const uint32_t hi12_th = s_hi12_th;
+        const uint32_t th_sh4 = hi12_th << 4;
+        uint32_t* eq_lo = eq_lo20_g + static_cast<size_t>(ms) * kPagedMaxEq;
+        int32_t* eq_id = eq_id_g + static_cast<size_t>(ms) * kPagedMaxEq;
+
+        auto handle_h16 = [&](uint32_t h, int idx) {
+            uint32_t hi12 = h >> 4;
+            if (hi12 > hi12_th) {
+                uint32_t p = atomicAdd(&s_out_cnt, 1u);
+                if (p < static_cast<uint32_t>(k_target)) out[p] = crow ? __ldg(&crow[idx]) : idx;
+            } else if (hi12 == hi12_th) {
+                uint32_t ep = atomicAdd(&s_eq_cnt, 1u);
+                if (ep < static_cast<uint32_t>(kPagedMaxEq)) {
+                    eq_lo[ep] = ((h & 0xFu) << 16) | static_cast<uint32_t>(row_lo[idx]);
+                    eq_id[ep] = crow ? __ldg(&crow[idx]) : idx;
+                } else {
+                    s_overflow = 1u;
+                }
+            }
+        };
+        auto check_pair = [&](uint32_t w, int base_idx) {
+            uint32_t h0 = w & 0xFFFFu;
+            uint32_t h1 = w >> 16;
+            if (h0 >= th_sh4) handle_h16(h0, base_idx + 0);
+            if (h1 >= th_sh4) handle_h16(h1, base_idx + 1);
+        };
+
+        for (int i8 = tid; i8 < (e8 >> 3); i8 += 256) {
+            uint4 v = row8[i8];
+            bool hit = ((v.x & 0xFFFFu) >= th_sh4) || ((v.x >> 16) >= th_sh4) ||
+                       ((v.y & 0xFFFFu) >= th_sh4) || ((v.y >> 16) >= th_sh4) ||
+                       ((v.z & 0xFFFFu) >= th_sh4) || ((v.z >> 16) >= th_sh4) ||
+                       ((v.w & 0xFFFFu) >= th_sh4) || ((v.w >> 16) >= th_sh4);
+            if (hit) {
+                const int base = i8 << 3;
+                check_pair(v.x, base + 0);
+                check_pair(v.y, base + 2);
+                check_pair(v.z, base + 4);
+                check_pair(v.w, base + 6);
+            }
+        }
+        if (e8 + tid < N_kv) {
+            uint32_t h = row_hi[e8 + tid];
+            if (h >= th_sh4) handle_h16(h, e8 + tid);
+        }
+        __syncthreads();
+
+        // Phase 4: Exact lo20 + lowest-ID tie-breaking
+        const uint32_t already = s_out_cnt;
+        if (already < static_cast<uint32_t>(k_target)) {
+            uint32_t rem_k = static_cast<uint32_t>(k_target) - already;
+            uint32_t* s_h = s_u.fin.h256;
+            auto pick_bin16 = [&](uint32_t& rk) -> uint32_t {
+                if (tid == 0) {
+                    uint32_t acc = 0u, w = 0u;
+                    for (int b = 15; b >= 0; --b) {
+                        uint32_t c = s_h[b];
+                        if (acc + c >= rk) { w = static_cast<uint32_t>(b); break; }
+                        acc += c;
+                    }
+                    s_w16 = w;
+                }
+                __syncthreads();
+                return s_w16;
+            };
+
+            if (s_overflow == 0u) {
+                const uint32_t n_eq = min(s_eq_cnt, static_cast<uint32_t>(kPagedMaxEq));
+                s_h[tid] = 0u; __syncthreads();
+                for (uint32_t i = tid; i < n_eq; i += 256u) atomicAdd(&s_h[(eq_lo[i] >> 12) & 0xFFu], 1u);
+                __syncthreads();
+                const uint32_t w2 = find_win_bin256_par(s_h, tid, rem_k, rem_k);
+
+                s_h[tid] = 0u; __syncthreads();
+                for (uint32_t i = tid; i < n_eq; i += 256u) {
+                    uint32_t lo = eq_lo[i];
+                    uint32_t b2 = (lo >> 12) & 0xFFu;
+                    if (b2 > w2) {
+                        uint32_t p = atomicAdd(&s_out_cnt, 1u);
+                        if (p < static_cast<uint32_t>(k_target)) out[p] = eq_id[i];
+                    } else if (b2 == w2) {
+                        atomicAdd(&s_h[(lo >> 4) & 0xFFu], 1u);
+                    }
+                }
+                __syncthreads();
+                const uint32_t w1 = find_win_bin256_par(s_h, tid, rem_k, rem_k);
+                const uint32_t pref16 = (w2 << 8) | w1;
+
+                s_h[tid] = 0u; __syncthreads();
+                for (uint32_t i = tid; i < n_eq; i += 256u) {
+                    uint32_t lo = eq_lo[i];
+                    if (((lo >> 12) & 0xFFu) == w2) {
+                        uint32_t p16 = lo >> 4;
+                        if (p16 > pref16) {
+                            uint32_t p = atomicAdd(&s_out_cnt, 1u);
+                            if (p < static_cast<uint32_t>(k_target)) out[p] = eq_id[i];
+                        } else if (p16 == pref16) {
+                            atomicAdd(&s_h[lo & 0xFu], 1u);
+                        }
+                    }
+                }
+                __syncthreads();
+                const uint32_t exact_lo20 = (pref16 << 4) | pick_bin16(rem_k);
+
+                for (uint32_t i = tid; i < n_eq; i += 256u) {
+                    uint32_t lo = eq_lo[i];
+                    if ((lo >> 4) == pref16 && lo > exact_lo20) {
+                        uint32_t p = atomicAdd(&s_out_cnt, 1u);
+                        if (p < static_cast<uint32_t>(k_target)) out[p] = eq_id[i];
+                    }
+                }
+                __syncthreads();
+
+                if (s_out_cnt < static_cast<uint32_t>(k_target)) {
+                    uint32_t need_t = static_cast<uint32_t>(k_target) - s_out_cnt;
+                    uint32_t id_pref = 0u;
+                    #pragma unroll
+                    for (int sh = 16; sh >= 0; sh -= 8) {
+                        s_h[tid] = 0u; __syncthreads();
+                        const uint32_t imask = (sh == 16) ? 0u : (~0u << (sh + 8));
+                        for (uint32_t i = tid; i < n_eq; i += 256u) {
+                            if (eq_lo[i] == exact_lo20) {
+                                uint32_t uid = static_cast<uint32_t>(eq_id[i]);
+                                if ((uid & imask) == id_pref) atomicAdd(&s_h[(uid >> sh) & 0xFFu], 1u);
+                            }
+                        }
+                        __syncthreads();
+                        uint32_t wb = find_win_bin256_asc_par(s_h, tid, need_t, need_t);
+                        id_pref |= (wb << sh);
+                        __syncthreads();
+                    }
+                    for (uint32_t i = tid; i < n_eq; i += 256u) {
+                        if (eq_lo[i] == exact_lo20 && static_cast<uint32_t>(eq_id[i]) <= id_pref) {
+                            uint32_t p = atomicAdd(&s_out_cnt, 1u);
+                            if (p < static_cast<uint32_t>(k_target)) out[p] = eq_id[i];
+                        }
+                    }
+                    __syncthreads();
+                }
+            } else {
+                s_h[tid] = 0u; __syncthreads();
+                for (int i = tid; i < N_kv; i += 256) {
+                    uint32_t h = row_hi[i];
+                    if ((h >> 4) == hi12_th) {
+                        uint32_t lo20 = ((h & 0xFu) << 16) | static_cast<uint32_t>(row_lo[i]);
+                        atomicAdd(&s_h[(lo20 >> 12) & 0xFFu], 1u);
+                    }
+                }
+                __syncthreads();
+                const uint32_t w2 = find_win_bin256_par(s_h, tid, rem_k, rem_k);
+                s_h[tid] = 0u; __syncthreads();
+                for (int i = tid; i < N_kv; i += 256) {
+                    uint32_t h = row_hi[i];
+                    if ((h >> 4) == hi12_th) {
+                        uint32_t lo20 = ((h & 0xFu) << 16) | static_cast<uint32_t>(row_lo[i]);
+                        uint32_t b2 = (lo20 >> 12) & 0xFFu;
+                        if (b2 > w2) {
+                            uint32_t p = atomicAdd(&s_out_cnt, 1u);
+                            if (p < static_cast<uint32_t>(k_target)) out[p] = crow ? __ldg(&crow[i]) : i;
+                        } else if (b2 == w2) {
+                            atomicAdd(&s_h[(lo20 >> 4) & 0xFFu], 1u);
+                        }
+                    }
+                }
+                __syncthreads();
+                const uint32_t pref16 = (w2 << 8) | find_win_bin256_par(s_h, tid, rem_k, rem_k);
+                s_h[tid] = 0u; __syncthreads();
+                for (int i = tid; i < N_kv; i += 256) {
+                    uint32_t h = row_hi[i];
+                    if ((h >> 4) == hi12_th) {
+                        uint32_t lo20 = ((h & 0xFu) << 16) | static_cast<uint32_t>(row_lo[i]);
+                        if (((lo20 >> 12) & 0xFFu) == w2) {
+                            uint32_t p16 = lo20 >> 4;
+                            if (p16 > pref16) {
+                                uint32_t p = atomicAdd(&s_out_cnt, 1u);
+                                if (p < static_cast<uint32_t>(k_target)) out[p] = crow ? __ldg(&crow[i]) : i;
+                            } else if (p16 == pref16) {
+                                atomicAdd(&s_h[lo20 & 0xFu], 1u);
+                            }
+                        }
+                    }
+                }
+                __syncthreads();
+                const uint32_t exact_lo20 = (pref16 << 4) | pick_bin16(rem_k);
+                for (int i = tid; i < N_kv; i += 256) {
+                    uint32_t h = row_hi[i];
+                    if ((h >> 4) == hi12_th) {
+                        uint32_t lo20 = ((h & 0xFu) << 16) | static_cast<uint32_t>(row_lo[i]);
+                        if ((lo20 >> 4) == pref16 && lo20 > exact_lo20) {
+                            uint32_t p = atomicAdd(&s_out_cnt, 1u);
+                            if (p < static_cast<uint32_t>(k_target)) out[p] = crow ? __ldg(&crow[i]) : i;
+                        }
+                    }
+                }
+                __syncthreads();
+
+                if (s_out_cnt < static_cast<uint32_t>(k_target)) {
+                    uint32_t need_t = static_cast<uint32_t>(k_target) - s_out_cnt;
+                    uint32_t id_pref = 0u;
+                    #pragma unroll
+                    for (int sh = 16; sh >= 0; sh -= 8) {
+                        s_h[tid] = 0u; __syncthreads();
+                        const uint32_t imask = (sh == 16) ? 0u : (~0u << (sh + 8));
+                        for (int i = tid; i < N_kv; i += 256) {
+                            uint32_t h = row_hi[i];
+                            if ((h >> 4) == hi12_th) {
+                                uint32_t lo20 = ((h & 0xFu) << 16) | static_cast<uint32_t>(row_lo[i]);
+                                if (lo20 == exact_lo20) {
+                                    uint32_t uid = static_cast<uint32_t>(crow ? __ldg(&crow[i]) : i);
+                                    if ((uid & imask) == id_pref) atomicAdd(&s_h[(uid >> sh) & 0xFFu], 1u);
+                                }
+                            }
+                        }
+                        __syncthreads();
+                        uint32_t wb = find_win_bin256_asc_par(s_h, tid, need_t, need_t);
+                        id_pref |= (wb << sh);
+                        __syncthreads();
+                    }
+                    for (int i = tid; i < N_kv; i += 256) {
+                        uint32_t h = row_hi[i];
+                        if ((h >> 4) == hi12_th) {
+                            uint32_t lo20 = ((h & 0xFu) << 16) | static_cast<uint32_t>(row_lo[i]);
+                            if (lo20 == exact_lo20) {
+                                int32_t idv = crow ? __ldg(&crow[i]) : i;
+                                if (static_cast<uint32_t>(idv) <= id_pref) {
+                                    uint32_t p = atomicAdd(&s_out_cnt, 1u);
+                                    if (p < static_cast<uint32_t>(k_target)) out[p] = idv;
+                                }
+                            }
+                        }
+                    }
+                    __syncthreads();
+                }
+            }
+        }
+
+        // Phase 5A: Deterministic ascending order for Top-512 token indices
+        if (len_mode != 2 && k_target == kTopK) {
+            for (int i = tid; i < kTopK; i += 256) s_u.fin.ties[i] = out[i];
+            __syncthreads();
+            smem_bitonic_sort_512_i32(s_u.fin.ties, tid);
+            for (int i = tid; i < kTopK; i += 256) out[i] = s_u.fin.ties[i];
+            __syncthreads();
+        }
+    }
+
+    // Phase 5B: L20 Hierarchical Block-8 Expansion into cand_out[q0 + ms, :] & cand_out_len[q0 + ms]
+    if (len_mode == 2 && cand_out != nullptr) {
+        const int32_t len_q = max(0, __ldg(&cache_lengths[q0 + ms]));
+        int32_t* dst_c = cand_out + static_cast<size_t>(q0 + ms) * max_cand_out;
+        if (len_q <= max_cand_out) {
+            for (int i = tid; i < len_q; i += 256) dst_c[i] = i;
+            if (tid == 0 && cand_out_len) cand_out_len[q0 + ms] = len_q;
+        } else {
+            if (tid == 0) s_cwrite = 0u;
+            __syncthreads();
+            const int n_blks = min(k_target, max_cand_out >> 3);
+            for (int bi = tid; bi < n_blks; bi += 256) {
+                int32_t b = out[bi];
+                if (b < 0) continue;
+                int32_t tok0 = b << 3;
+                int32_t cnt = min(8, max(0, len_q - tok0));
+                if (cnt > 0) {
+                    uint32_t pos = atomicAdd(&s_cwrite, static_cast<uint32_t>(cnt));
+                    for (int t = 0; t < cnt; ++t) {
+                        if (pos + t < static_cast<uint32_t>(max_cand_out)) {
+                            dst_c[pos + t] = tok0 + t;
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+            if (tid == 0 && cand_out_len) cand_out_len[q0 + ms] = static_cast<int32_t>(min(s_cwrite, static_cast<uint32_t>(max_cand_out)));
+        }
+    }
+}
+
+// ============================================================================
 // Single-Launch Zero-Workspace Streaming Exact FP32 Top-K Kernels (Q >= 64)
 //   - 1 CUDA Graph node per layer for ANY Q in [64 .. 2048+] (zero 200K node bloat!)
 //   - 0 B global score traffic (exact 32-bit sortable_u32 SMEM compaction)
@@ -5446,44 +5833,40 @@ extern "C" ds41_status_t ds41_k2_indexer_paged_top512(
         }
 
         // Exact Token Top-512 Radix Selection
-        k_k2_paged_hist12_kernel<<<dim3(tok_splits, m_sub), 256, 0, st>>>(
-            ws.scores_hi16, ws.hist12, d_cache_lengths, d_cand_in_len,
-            q0, score_row_stride, max_items_tok, kTopK, len_mode_tok
-        );
-        k_k2_paged_find_hi12_and_clear_kernel<<<m_sub, 256, 0, st>>>(
-            ws.hist12, ws.meta, d_cache_lengths, d_cand_in, d_cand_in_len, max_cand_in,
-            d_top512_out, kTopK, q0, max_items_tok, kTopK, len_mode_tok
-        );
-        k_k2_paged_extract_hi12_kernel<<<dim3(tok_splits, m_sub), 256, 0, st>>>(
-            ws.scores_hi16, ws.scores_lo16, ws.meta, ws.eq_lo20, ws.eq_id,
-            d_cache_lengths, d_cand_in, d_cand_in_len, max_cand_in,
-            d_top512_out, kTopK, q0, score_row_stride, max_items_tok, kTopK, len_mode_tok
-        );
-        k_k2_paged_finish_lo20_kernel<<<m_sub, 256, 0, st>>>(
-            ws.scores_hi16, ws.scores_lo16, ws.meta, ws.eq_lo20, ws.eq_id,
-            d_cache_lengths, d_cand_in, d_cand_in_len, max_cand_in,
-            d_top512_out, kTopK, nullptr, nullptr, 0,
-            q0, score_row_stride, max_items_tok, kTopK, len_mode_tok
-        );
+        if (has_cand_in || max_items_tok <= 32768) {
+            k_k2_paged_fused_select_single_cta_kernel<<<m_sub, 256, 0, st>>>(
+                ws.scores_hi16, ws.scores_lo16, ws.eq_lo20, ws.eq_id,
+                d_cache_lengths, d_cand_in, d_cand_in_len, max_cand_in,
+                d_top512_out, kTopK, nullptr, nullptr, 0,
+                q0, score_row_stride, max_items_tok, kTopK, len_mode_tok
+            );
+        } else {
+            k_k2_paged_hist12_kernel<<<dim3(tok_splits, m_sub), 256, 0, st>>>(
+                ws.scores_hi16, ws.hist12, d_cache_lengths, d_cand_in_len,
+                q0, score_row_stride, max_items_tok, kTopK, len_mode_tok
+            );
+            k_k2_paged_find_hi12_and_clear_kernel<<<m_sub, 256, 0, st>>>(
+                ws.hist12, ws.meta, d_cache_lengths, d_cand_in, d_cand_in_len, max_cand_in,
+                d_top512_out, kTopK, q0, max_items_tok, kTopK, len_mode_tok
+            );
+            k_k2_paged_extract_hi12_kernel<<<dim3(tok_splits, m_sub), 256, 0, st>>>(
+                ws.scores_hi16, ws.scores_lo16, ws.meta, ws.eq_lo20, ws.eq_id,
+                d_cache_lengths, d_cand_in, d_cand_in_len, max_cand_in,
+                d_top512_out, kTopK, q0, score_row_stride, max_items_tok, kTopK, len_mode_tok
+            );
+            k_k2_paged_finish_lo20_kernel<<<m_sub, 256, 0, st>>>(
+                ws.scores_hi16, ws.scores_lo16, ws.meta, ws.eq_lo20, ws.eq_id,
+                d_cache_lengths, d_cand_in, d_cand_in_len, max_cand_in,
+                d_top512_out, kTopK, nullptr, nullptr, 0,
+                q0, score_row_stride, max_items_tok, kTopK, len_mode_tok
+            );
+        }
 
         // Optional L20 Hierarchical Block-8 Top-2048 Selection -> Expand to 16,384 candidates
         if (has_cand_out) {
             const int32_t max_blks = min((max_pages * page_size + 7) >> 3, kPagedMaxBlk);
-            k_k2_paged_hist12_kernel<<<dim3(8, m_sub), 256, 0, st>>>(
-                ws.blk_hi16, ws.hist12, d_cache_lengths, nullptr,
-                q0, kPagedMaxBlk, max_blks, k_blk_target, 2
-            );
-            k_k2_paged_find_hi12_and_clear_kernel<<<m_sub, 256, 0, st>>>(
-                ws.hist12, ws.meta, d_cache_lengths, nullptr, nullptr, 0,
-                ws.top_blk, 2048, q0, max_blks, k_blk_target, 2
-            );
-            k_k2_paged_extract_hi12_kernel<<<dim3(8, m_sub), 256, 0, st>>>(
-                ws.blk_hi16, ws.blk_lo16, ws.meta, ws.eq_lo20, ws.eq_id,
-                d_cache_lengths, nullptr, nullptr, 0,
-                ws.top_blk, 2048, q0, kPagedMaxBlk, max_blks, k_blk_target, 2
-            );
-            k_k2_paged_finish_lo20_kernel<<<m_sub, 256, 0, st>>>(
-                ws.blk_hi16, ws.blk_lo16, ws.meta, ws.eq_lo20, ws.eq_id,
+            k_k2_paged_fused_select_single_cta_kernel<<<m_sub, 256, 0, st>>>(
+                ws.blk_hi16, ws.blk_lo16, ws.eq_lo20, ws.eq_id,
                 d_cache_lengths, nullptr, nullptr, 0,
                 ws.top_blk, 2048, d_cand_out, d_cand_out_len, max_cand_out,
                 q0, kPagedMaxBlk, max_blks, k_blk_target, 2

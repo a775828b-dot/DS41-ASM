@@ -118,6 +118,13 @@ target_compile_options(test_m3_dualbus_and_ebd PRIVATE
 )
 target_link_libraries(test_m3_dualbus_and_ebd PRIVATE ds41_asm)
 
+# ---- M4a Bare CUcontext Unified Runtime Minimal Vertical Slice Verification ----
+add_executable(test_m4a_bare_runtime tests/test_m4a_bare_runtime.cu)
+target_compile_options(test_m4a_bare_runtime PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:${DS41_CUDA_FLAGS}>
+)
+target_link_libraries(test_m4a_bare_runtime PRIVATE ds41_asm)
+
 option(DS41_BUILD_ASAN_TESTS "Build ASan/UBSan CPU verification target" ON)
 if(DS41_BUILD_ASAN_TESTS)
     add_executable(test_m2_zen4_asan

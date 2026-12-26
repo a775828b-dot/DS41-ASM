@@ -19,9 +19,11 @@ extern "C" {
 #define DS41_DECODER_START            20
 #define DS41_DECODER_LAYERS           20
 #define DS41_NUM_EXPERTS              384
+#define DS41_DSPARK_NUM_EXPERTS       128
 #define DS41_HIDDEN_SIZE              5120
 #define DS41_MOE_INTER_SIZE           2304
 #define DS41_TOPK_EXPERTS             6
+#define DS41_DSPARK_TOPK_EXPERTS      3
 #define DS41_SWA_WINDOW               128
 #define DS41_PYRAMID_MAX_ROWS         2541  /* 128 + 127 * (39 - 20) */
 #define DS41_INDEX_N_HEADS            32
@@ -746,6 +748,22 @@ ds41_status_t ds41_k3_router_top6_v2(
     void*           cuda_stream
 );
 
+/* K3 (M4a): CUDA-Graph-safe Single-Wave Fused 3L DSpark Draft Router (BF16 [128, 5120] + sqrtsoftplus + bias + Top-3). */
+ds41_status_t ds41_k3_router_top3_e128_v2(
+    const uint16_t* d_x_bf16,
+    const uint16_t* d_gate_w_bf16,      /* [128, 5120] BF16 */
+    const float*    d_gate_bias_f32,    /* optional [128] F32 */
+    const int32_t*  d_num_valid_tokens, /* optional [1] int32 */
+    float*          d_logits_ws,        /* [M, 128] caller-owned scratch */
+    float*          d_selected_logits,  /* optional [M, 3] F32 */
+    int32_t*        d_topk_ids,         /* [M, 3] int32 */
+    float*          d_topk_weights,     /* [M, 3] float32 */
+    uint32_t*       d_arrive_counter,   /* optional [1] zero-init persistent CoreStorage counter for 1-launch 64-CTA wave */
+    int32_t         M,
+    float           routed_scaling_factor,
+    void*           cuda_stream
+);
+
 /* K3: Async 60.0 MiB Persisting L2 Prefetch of next layer's uncompressed FP8 dense weights
  * (wqa_wkva + wq_b) launched on low-priority stream / inside gpu_wait_cpu idle window. */
 ds41_status_t ds41_k3_configure_persist_l2_window(
@@ -1183,6 +1201,274 @@ ds41_status_t ds41_wtinylfu_get_stats(
 );
 
 void ds41_wtinylfu_destroy(ds41_wtinylfu_swapper_t* sw);
+
+// ============================================================================
+// 9. M4a: Bare CUcontext Unified Runtime Minimal Vertical Slice
+//         - Uniform S=63 + 5-Way Stage-DMA Ring + >= 1.11M KV Unified Arena Planner
+//         - Lock-Free Adaptive CUcontext Decode Landing-Window Pacer (0 Driver Mutex Spam)
+//         - AVX-512 O(Delta-N) 1M Incremental Prefix Block Matcher & RFC-8259 Token Parser
+// ============================================================================
+#define DS41_M4A_STAGE_RING_BUFS_MIN       4
+#define DS41_M4A_STAGE_RING_BUFS_DEFAULT   4
+#define DS41_M4A_UNIFIED_HOT_SLOTS         63
+#define DS41_M4A_MIN_KV_TOKENS             1110000ULL
+#define DS41_M4A_STAGE_TILE_BYTES          601620480ULL /* 32 experts x 18,796,544 B aligned */
+#define DS41_M4A_PREFIX_BLOCK_TOKENS       64
+
+typedef struct ds41_m4a_unified_arena_plan_s {
+    uint64_t total_vram_bytes;
+    uint64_t weights_bytes;             /* Uniform S=63 + uncompressed FP8 dense + BF16 lm_head + 3L DSpark */
+    uint64_t graph_pool_bytes;          /* Shared c=1 CUDA Graph pool (max_split_size_mb:32 + disjoint Step A/B/C) */
+    uint64_t stage_ring_bytes;          /* stage_ring_bufs * 601,620,480 B (5-way ring = 2.8015 GiB) */
+    uint64_t engram_persistent_bytes;   /* L1 + L14 persistent Engram device buffers */
+    uint64_t reserve_bytes;             /* Bare CUcontext driver reserve */
+    uint64_t kv_cache_budget_bytes;     /* Remaining bare CUcontext VRAM dedicated to paged KV + snapshots */
+    uint64_t vram_kv_pages;             /* 128-token paged KV capacity */
+    uint64_t vram_kv_tokens;            /* Hard gate: MUST be >= 1,110,000 */
+    uint64_t host_pinned_stage_bytes;   /* host_stage_slabs * 601,620,480 B */
+    uint64_t host_pinned_total_bytes;   /* stage + swap + cpushare + mailbox (MUST be <= 22.0 GiB) */
+    int32_t  enc_hot_slots;             /* 63 */
+    int32_t  dec_hot_slots;             /* 63 */
+    int32_t  stage_ring_bufs;           /* 5 */
+    int32_t  host_stage_slabs;          /* e.g. 34..35 (<= 22.0 GiB total VmLck) */
+    int32_t  all_40l_5tile_enabled;     /* 1 */
+    int32_t  exact_pyramid_tail_enabled;/* 1 (L20..39 2,541 -> 128 + Reindex) */
+    int32_t  pure_3l_dspark_only;       /* 1 (strictly NO M4b SAM/REST/N-gram retrieval draft override) */
+    uint64_t hot_slot_vmm_evictions;    /* Hard invariant: 0 */
+    int32_t  gates_pass;                /* 1 iff all M4a memory & boundary invariants hold */
+} ds41_m4a_unified_arena_plan_t;
+
+/* Compute and fail-closed validate the M4a bare CUcontext unified single-core memory budget. */
+ds41_status_t ds41_m4a_plan_unified_vram(
+    uint64_t total_vram_bytes,
+    uint64_t graph_pool_bytes,
+    uint64_t reserve_bytes,
+    int32_t  hot_slots,
+    int32_t  stage_ring_bufs,
+    int32_t  host_stage_slabs,
+    ds41_m4a_unified_arena_plan_t* out_plan
+);
+
+/* Lock-free bare CUcontext adaptive decode landing-window pacer:
+ * Eliminates ~750,000/sec cuEventQuery driver-mutex acquisitions during the first ~88% of a
+ * c=1 speculative decode step (preventing CUcontext mutex contention against background
+ * W-TinyLFU H2D swaps and 4-stream Engram prefetches), then enters a zero-sleep tight landing
+ * spin across the final landing_margin_ns window for < 5 us completion turnaround. */
+typedef struct ds41_m4a_step_pacer_s {
+    uint64_t ewma_step_ns;
+    uint64_t min_recent_step_ns;
+    uint64_t landing_margin_ns;
+    uint64_t max_coarse_backoff_ns;
+    uint64_t completed_steps;
+} ds41_m4a_step_pacer_t;
+
+void ds41_m4a_pacer_init(
+    ds41_m4a_step_pacer_t* pacer,
+    uint64_t initial_est_ns,
+    uint64_t landing_margin_ns,
+    uint64_t max_coarse_backoff_ns
+);
+
+/* Returns 0 when inside the tight landing window (caller should tight-spin poll immediately),
+ * or a bounded backoff duration in nanoseconds (<= max_coarse_backoff_ns) before next poll. */
+uint64_t ds41_m4a_pacer_suggest_wait_ns(
+    const ds41_m4a_step_pacer_t* pacer,
+    uint64_t elapsed_since_dispatch_ns
+);
+
+void ds41_m4a_pacer_observe_step_ns(
+    ds41_m4a_step_pacer_t* pacer,
+    uint64_t actual_gpu_step_ns
+);
+
+/* AVX-512 64-byte SIMD exact prefix block matcher for 64-token PrefixHistory blocks (256 B/block):
+ * Returns the exact number of leading identical 64-token blocks in [0 .. min_blocks], reducing
+ * 1M+Delta-N incremental prefix hashing from O(N) (16,250 Blake2b blocks) to O(Delta-N / 64). */
+size_t ds41_m4a_prefix_common_u32_blocks(
+    const uint32_t* prev_tokens,
+    size_t prev_len,
+    const uint32_t* cur_tokens,
+    size_t cur_len
+);
+
+/* Fast RFC-8259 unsigned 32-bit integer array scanner for pre-tokenized JSON slices
+ * (content inside `[ ... ]`), writing parsed u32 tokens into out_tokens[0..max_tokens).
+ * Returns DS41_OK and *out_count on valid RFC-8259 integer list, or DS41_ERR_INVALID_ARG on syntax fallback. */
+ds41_status_t ds41_m4a_fast_parse_u32_tokens(
+    const uint8_t* json_inner_bytes,
+    size_t nbytes,
+    uint32_t* out_tokens,
+    size_t max_tokens,
+    size_t* out_count
+);
+
+/* Probe hardware MONITORX/MWAITX availability on bare-metal AuthenticAMD Zen 4 hosts
+ * (CPUID.1:ECX[31] hypervisor == 0 && CPUID.0x80000001:ECX[29] MWAITX == 1). */
+int32_t ds41_m4a_has_mwaitx(void);
+
+/* Zero-cuEventQuery mapped completion-word wait primitive paired with cuStreamWriteValue32_v2:
+ * Polls a 4-byte aligned device-mapped pinned host word written by GPU stream MemOp, avoiding
+ * CUcontext mutex contention with background async H2D hot-slot swaps during decode steps.
+ * Defaults to C0 PAUSE cacheline spin (allow_mwaitx == 0) so Linux amd_pstate/schedutil keeps
+ * APERF at full boost frequency on unpinned host worker cores; supports bounded MONITORX/MWAITX
+ * C0 wait when allow_mwaitx != 0 on pinned performance-governor cores. Returns 1 if completed. */
+int32_t ds41_m4a_wait_completion_u32(
+    const volatile uint32_t* mapped_word,
+    uint32_t required_fence,
+    int32_t tight_landing,
+    int32_t allow_mwaitx
+);
+
+/* Op-2A (M4a In-Graph): Deterministic Single-Launch Fused Invalid-Score Mask + Top-K + Softmax +
+ * Top-P + Min-P + Renormalization over [R, V] logits (replaces 15 fragmented Triton/FlashInfer
+ * sampling launches and ~25.8 MiB DRAM traffic per decode step; safe both in-place and out-of-place). */
+ds41_status_t ds41_m4a_fused_filter_norm_probs_sm120(
+    const float*   d_scores_f32,        /* [R, V] float32 input scores */
+    uint8_t*       d_valid_u8,          /* [R] bool (uint8_t in/out) */
+    const int32_t* d_top_k_i32,         /* [R] int32 (<=0 or >=V disables Top-K) */
+    const float*   d_top_p_f32,         /* [R] float32 ((0, 1]) */
+    const float*   d_params_f32,        /* [capacity, param_stride] float32 (min_p at +2) */
+    const int32_t* d_slots_i32,         /* optional [batch] int32 physical slot map (NULL uses r / cur_width) */
+    int32_t        capacity,            /* DeviceRequestState capacity */
+    int32_t        param_stride,        /* row stride of d_params_f32 (6) */
+    int32_t        cur_width,           /* columns per batch row */
+    float*         d_out_probs_f32,     /* [R, V] float32 normalized probabilities (may alias d_scores_f32) */
+    int32_t        R,                   /* batch * cur_width */
+    int32_t        V,                   /* 129280 */
+    void*          cuda_stream
+);
+
+/* Op-2B (M4a In-Graph): Single-Launch Fused Speculative Distribution Validation + Philox-4x32-10
+ * ChainSpeculativeSampling + Monotonic Survival Prefix Product + SpeculativeAcceptance Commit
+ * (replaces 38 fragmented PyTorch/Triton/FlashInfer launches and eliminates 4.65 MiB safe_probs copy). */
+ds41_status_t ds41_m4a_fused_stochastic_verify_sm120(
+    const float*    d_draft_probs_f32,  /* [B, K, V] float32 */
+    const int64_t*  d_draft_ids_i64,    /* [B, K] int64 */
+    const uint8_t*  d_draft_valid_u8,   /* [B, K] bool (uint8_t) */
+    const float*    d_target_probs_f32, /* [B, K + 1, V] float32 */
+    const uint8_t*  d_target_valid_u8,  /* [B, K + 1] bool (uint8_t) */
+    const int32_t*  d_slots_i32,        /* [B] int32 */
+    const int64_t*  d_generations_i64,  /* [B] int64 */
+    const int32_t*  d_live_rows_i32,    /* [1] int32 */
+    const int64_t*  d_state_gen_i64,    /* [capacity] int64 */
+    const int32_t*  d_state_status_i32, /* [capacity] int32 (RUNNING == 1) */
+    const uint64_t* d_state_seed_u64,   /* [capacity] uint64 */
+    const int64_t*  d_rng_gen_i64,      /* [capacity] int64 */
+    const int64_t*  d_rng_offset_i64,   /* [capacity] int64 */
+    const int32_t*  d_token_limits_i32, /* optional [B] int32 (NULL when unbounded) */
+    int64_t*        d_out_tokens_i64,   /* [B, K + 1] int64 */
+    int32_t*        d_out_proposed_i32, /* [B] int32 */
+    int32_t*        d_out_accepted_i32, /* [B] int32 */
+    int32_t*        d_out_offered_i32,  /* [B] int32 */
+    uint8_t*        d_out_valid_u8,     /* [B] bool (uint8_t) */
+    int64_t*        d_out_rng_inc_i64,  /* [B] int64 */
+    float*          d_out_survival_f32, /* [B, K] float32 */
+    int32_t         B,                  /* batch */
+    int32_t         width,              /* K + 1 (>= 2) */
+    int32_t         V,                  /* 129280 */
+    int32_t         capacity,           /* DeviceRequestState capacity */
+    int64_t         draw_reservation,   /* 4 * ((width + 4) / 4) */
+    void*           cuda_stream
+);
+
+/* Op-2C (M4a In-Graph): Fused 3-Step Markov Draft Candidate Scoring + Top-64 Selection +
+ * Softmax/Top-P/Min-P + Triton-Bit-Exact Philox-4x32-10 Sampling (directly consumes BF16 or FP32
+ * logits without intermediate .float() copy, replacing _draft_score_candidates + _draft_scores_finish
+ * + _select_and_sample across all Markov steps). */
+ds41_status_t ds41_m4a_fused_draft_score_select_sample_sm120(
+    const void*     d_logits,           /* [B, logit_stride] BF16 (logits_is_bf16=1) or FP32 (0) */
+    int32_t         logits_is_bf16,
+    int64_t         logit_stride,
+    const void*     d_bias,             /* optional [B, bias_stride] BF16 (bias_is_bf16=1) or FP32 (0) */
+    int32_t         bias_is_bf16,
+    int64_t         bias_stride,
+    const int32_t*  d_histogram_i32,    /* [capacity, hist_stride] int32 */
+    int64_t         hist_stride,
+    const int64_t*  d_prefix_ids_i64,   /* [B, candidate_stride] int64 */
+    int64_t         candidate_stride,
+    int32_t         prefix_len,         /* PREFIX >= 0 */
+    const int32_t*  d_slots_i32,        /* [B] int32 */
+    const int64_t*  d_generations_i64,  /* [B] int64 */
+    const int32_t*  d_live_rows_i32,    /* [1] int32 */
+    const int64_t*  d_state_gen_i64,    /* [capacity] int64 */
+    const int32_t*  d_state_status_i32, /* [capacity] int32 */
+    const int32_t*  d_state_topk_i32,   /* [capacity] int32 */
+    const float*    d_params_f32,       /* [capacity, 6] float32 */
+    const int32_t*  d_grammar_mask_i32, /* [capacity, mask_stride] int32 */
+    int64_t         mask_stride,
+    const int32_t*  d_grammar_en_i32,   /* [capacity] int32 */
+    const int64_t*  d_seed_i64,         /* [B] int64 / uint64 */
+    const int64_t*  d_offset_i64,       /* [B] int64 */
+    int64_t*        d_local_cands_i64,  /* [B * 32 * 64] int64 scratch */
+    float*          d_block_max_f32,    /* [B * 32] float32 scratch */
+    float*          d_maximum_f32,      /* [B] float32 out */
+    uint8_t*        d_valid_u8,         /* [B] bool (uint8_t) out */
+    int32_t*        d_packed_topk_i32,  /* [B] int32 out */
+    float*          d_packed_topp_f32,  /* [B] float32 out */
+    float*          d_probs_f32,        /* optional [B, V] float32 dense probs out (NULL if write_dense==0) */
+    int64_t*        d_sampled_i64,      /* [B] int64 sampled token out */
+    int64_t*        d_support_ids_i64,  /* optional [B, 64] int64 support token IDs out */
+    float*          d_support_probs_f32,/* optional [B, 64] float32 support probs out */
+    int32_t         write_dense,        /* 1 = zero & write dense Probabilities[B, V] */
+    int32_t         B,                  /* batch */
+    int32_t         V,                  /* 129280 */
+    int32_t         capacity,           /* DeviceRequestState capacity */
+    void*           cuda_stream
+);
+
+uint64_t ds41_m4a_op2a_ws_bytes(int32_t R);
+
+ds41_status_t ds41_m4a_fused_filter_norm_probs_ws_sm120(
+    const float*   d_scores_f32,
+    uint8_t*       d_valid_u8,
+    const int32_t* d_top_k_i32,
+    const float*   d_top_p_f32,
+    const float*   d_params_f32,
+    const int32_t* d_slots_i32,
+    int32_t        capacity,
+    int32_t        param_stride,
+    int32_t        cur_width,
+    float*         d_out_probs_f32,
+    void*          d_ws,
+    uint64_t       ws_bytes,
+    int32_t        R,
+    int32_t        V,
+    void*          cuda_stream
+);
+
+uint64_t ds41_m4a_op2b_ws_bytes(int32_t B);
+
+ds41_status_t ds41_m4a_fused_stochastic_verify_ws_sm120(
+    const float*    d_draft_probs_f32,
+    const int64_t*  d_draft_ids_i64,
+    const uint8_t*  d_draft_valid_u8,
+    const float*    d_target_probs_f32,
+    const uint8_t*  d_target_valid_u8,
+    const int32_t*  d_slots_i32,
+    const int64_t*  d_generations_i64,
+    const int32_t*  d_live_rows_i32,
+    const int64_t*  d_state_gen_i64,
+    const int32_t*  d_state_status_i32,
+    const uint64_t* d_state_seed_u64,
+    const int64_t*  d_rng_gen_i64,
+    const int64_t*  d_rng_offset_i64,
+    const int32_t*  d_token_limits_i32,
+    int64_t*        d_out_tokens_i64,
+    int32_t*        d_out_proposed_i32,
+    int32_t*        d_out_accepted_i32,
+    int32_t*        d_out_offered_i32,
+    uint8_t*        d_out_valid_u8,
+    int64_t*        d_out_rng_inc_i64,
+    float*          d_out_survival_f32,
+    void*           d_ws,
+    uint64_t        ws_bytes,
+    int32_t         B,
+    int32_t         width,
+    int32_t         V,
+    int32_t         capacity,
+    int64_t         draw_reservation,
+    void*           cuda_stream
+);
 
 #ifdef __cplusplus
 }

@@ -22,6 +22,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -230,7 +233,7 @@ ds41_status_t ds41_vram_pool_create(
             s_hot = 63;
             part_e = align_up_2m(kPartE64KBytes);
             prefill_chunk = 65536;
-            gpu_ring_bufs = 4;
+            gpu_ring_bufs = 5;
             break;
         case DS41_TIER_64K_S61:
             s_hot = 61;
@@ -302,7 +305,7 @@ ds41_status_t ds41_vram_pool_set_persisting_l2(
     uint64_t* out_actual_bytes
 ) {
     if (!pool) {
-        // Standalone active-CUcontext clamp mode (for bare CUcontext servers such as Helios)
+        // Standalone active-CUcontext clamp mode (for bare CUcontext servers without PyTorch)
         CUdevice dev = 0;
         if (cuCtxGetDevice(&dev) != CUDA_SUCCESS) return DS41_ERR_CUDA;
         int hw_max_i = 0;
@@ -457,6 +460,314 @@ ds41_status_t ds41_os_scheme_b_restore(ds41_os_scheme_b_t* ctrl) {
     }
     delete ctrl;
     return DS41_OK;
+}
+
+// ============================================================================
+// M4a: Bare CUcontext Unified Arena Planner, Lock-Free Step Pacer & O(Delta-N) Scanner
+// ============================================================================
+ds41_status_t ds41_m4a_plan_unified_vram(
+    uint64_t total_vram_bytes,
+    uint64_t graph_pool_bytes,
+    uint64_t reserve_bytes,
+    int32_t  hot_slots,
+    int32_t  stage_ring_bufs,
+    int32_t  host_stage_slabs,
+    ds41_m4a_unified_arena_plan_t* out_plan
+) {
+    if (!out_plan || hot_slots <= 0 || hot_slots > DS41_NUM_EXPERTS ||
+        stage_ring_bufs < 2 || stage_ring_bufs > 8 || host_stage_slabs < 2) {
+        return DS41_ERR_INVALID_ARG;
+    }
+    std::memset(out_plan, 0, sizeof(*out_plan));
+
+    // Bare CUcontext fixed footprint for uniform S=63 + 3L DSpark + uncompressed FP8 dense + BF16 lm_head:
+    // At S=63: weights_bytes = 65,714,985,727 B (scales by kHotSlot40LBytes per slot delta from 63).
+    constexpr uint64_t kS63WeightsBytes = 65714985727ULL;
+    const int64_t slot_delta = static_cast<int64_t>(hot_slots) - 63LL;
+    const uint64_t weights_b = static_cast<uint64_t>(
+        static_cast<int64_t>(kS63WeightsBytes) + slot_delta * static_cast<int64_t>(kHotSlot40LBytes)
+    );
+    const uint64_t ring_b = align_up_2m(static_cast<uint64_t>(stage_ring_bufs) * DS41_M4A_STAGE_TILE_BYTES);
+    const uint64_t engram_b = 814ULL * kMiB;      // 2x 384 MiB weights + hashes/scales + I/O state
+    const uint64_t ctx_exec_b = 660ULL * kMiB;    // Bare CUcontext + 41 SM120a CUDA Graph executables
+
+    const uint64_t fixed_loaded = weights_b + graph_pool_bytes + ring_b + engram_b + ctx_exec_b;
+    const uint64_t needed_with_reserve = fixed_loaded + reserve_bytes;
+    if (needed_with_reserve >= total_vram_bytes) {
+        return DS41_ERR_OOM;
+    }
+    const uint64_t kv_budget = total_vram_bytes - needed_with_reserve;
+    // Account ~3.2% shared snapshot slot reserve alongside 113,920 B/page (128 tokens/page)
+    const uint64_t eff_kv_bytes = (kv_budget * 968ULL) / 1000ULL;
+    const uint64_t kv_pages = eff_kv_bytes / DS41_KV_PAGE_BYTES;
+    const uint64_t kv_tokens = kv_pages * DS41_KV_PAGE_TOKENS;
+
+    // Host pinned RAM budget: stage slabs + swap slabs (16 * 18.79 MiB = ~301 MiB) + cpushare (1,284 MiB) + mailbox (56 MiB)
+    const uint64_t host_stage_b = static_cast<uint64_t>(host_stage_slabs) * DS41_M4A_STAGE_TILE_BYTES;
+    const uint64_t host_aux_b = (301ULL + 1284ULL + 56ULL) * kMiB;
+    const uint64_t host_total_b = host_stage_b + host_aux_b;
+
+    out_plan->total_vram_bytes = total_vram_bytes;
+    out_plan->weights_bytes = weights_b;
+    out_plan->graph_pool_bytes = graph_pool_bytes;
+    out_plan->stage_ring_bytes = ring_b;
+    out_plan->engram_persistent_bytes = engram_b;
+    out_plan->reserve_bytes = reserve_bytes;
+    out_plan->kv_cache_budget_bytes = kv_budget;
+    out_plan->vram_kv_pages = kv_pages;
+    out_plan->vram_kv_tokens = kv_tokens;
+    out_plan->host_pinned_stage_bytes = host_stage_b;
+    out_plan->host_pinned_total_bytes = host_total_b;
+    out_plan->enc_hot_slots = hot_slots;
+    out_plan->dec_hot_slots = hot_slots;
+    out_plan->stage_ring_bufs = stage_ring_bufs;
+    out_plan->host_stage_slabs = host_stage_slabs;
+    out_plan->all_40l_5tile_enabled = 1;
+    out_plan->exact_pyramid_tail_enabled = 1;
+    out_plan->pure_3l_dspark_only = 1;
+    out_plan->hot_slot_vmm_evictions = 0;
+    out_plan->gates_pass = (
+        kv_tokens >= DS41_M4A_MIN_KV_TOKENS &&
+        host_total_b <= DS41_MAX_PINNED_HOST_BYTES &&
+        stage_ring_bufs >= DS41_M4A_STAGE_RING_BUFS_MIN &&
+        hot_slots >= DS41_M4A_UNIFIED_HOT_SLOTS &&
+        out_plan->hot_slot_vmm_evictions == 0
+    ) ? 1 : 0;
+
+    return out_plan->gates_pass ? DS41_OK : DS41_ERR_INVARIANT;
+}
+
+void ds41_m4a_pacer_init(
+    ds41_m4a_step_pacer_t* pacer,
+    uint64_t initial_est_ns,
+    uint64_t landing_margin_ns,
+    uint64_t max_coarse_backoff_ns
+) {
+    if (!pacer) return;
+    pacer->ewma_step_ns = initial_est_ns;
+    pacer->min_recent_step_ns = initial_est_ns;
+    pacer->landing_margin_ns = (landing_margin_ns > 0) ? landing_margin_ns : 1500000ULL; // 1.5 ms default
+    pacer->max_coarse_backoff_ns = (max_coarse_backoff_ns > 0) ? max_coarse_backoff_ns : 80000ULL; // 80 us max
+    pacer->completed_steps = 0;
+}
+
+uint64_t ds41_m4a_pacer_suggest_wait_ns(
+    const ds41_m4a_step_pacer_t* pacer,
+    uint64_t elapsed_since_dispatch_ns
+) {
+    if (!pacer || pacer->completed_steps < 2 || pacer->min_recent_step_ns == 0) {
+        return 0ULL;
+    }
+    const uint64_t ref_ns = std::min(pacer->ewma_step_ns, pacer->min_recent_step_ns);
+    if (ref_ns <= pacer->landing_margin_ns) return 0ULL;
+    const uint64_t landing_start_ns = ref_ns - pacer->landing_margin_ns;
+    if (elapsed_since_dispatch_ns >= landing_start_ns) {
+        return 0ULL; // Inside tight landing window -> zero backoff!
+    }
+    const uint64_t rem_to_landing = landing_start_ns - elapsed_since_dispatch_ns;
+    return std::min(rem_to_landing >> 1, pacer->max_coarse_backoff_ns);
+}
+
+void ds41_m4a_pacer_observe_step_ns(
+    ds41_m4a_step_pacer_t* pacer,
+    uint64_t actual_gpu_step_ns
+) {
+    if (!pacer || actual_gpu_step_ns == 0) return;
+    if (pacer->completed_steps == 0 || pacer->ewma_step_ns == 0) {
+        pacer->ewma_step_ns = actual_gpu_step_ns;
+        pacer->min_recent_step_ns = actual_gpu_step_ns;
+    } else {
+        // Fast downward adaptation (1/4), conservative upward drift (1/8) so we never overshoot landing!
+        if (actual_gpu_step_ns < pacer->ewma_step_ns) {
+            pacer->ewma_step_ns = (pacer->ewma_step_ns * 3ULL + actual_gpu_step_ns) >> 2;
+        } else {
+            pacer->ewma_step_ns = (pacer->ewma_step_ns * 7ULL + actual_gpu_step_ns) >> 3;
+        }
+        if (actual_gpu_step_ns <= pacer->min_recent_step_ns) {
+            pacer->min_recent_step_ns = actual_gpu_step_ns;
+        } else {
+            // Gentle 0.4% upward decay per step so transient fast steps don't permanently shrink min
+            pacer->min_recent_step_ns += (actual_gpu_step_ns - pacer->min_recent_step_ns) >> 8;
+        }
+    }
+    pacer->completed_steps += 1;
+}
+
+size_t ds41_m4a_prefix_common_u32_blocks(
+    const uint32_t* prev_tokens,
+    size_t prev_len,
+    const uint32_t* cur_tokens,
+    size_t cur_len
+) {
+    if (!prev_tokens || !cur_tokens) return 0;
+    const size_t max_blocks = std::min(prev_len, cur_len) / DS41_M4A_PREFIX_BLOCK_TOKENS;
+    size_t b = 0;
+#if defined(__AVX512F__)
+    for (; b < max_blocks; ++b) {
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(prev_tokens + b * DS41_M4A_PREFIX_BLOCK_TOKENS);
+        const uint8_t* c = reinterpret_cast<const uint8_t*>(cur_tokens + b * DS41_M4A_PREFIX_BLOCK_TOKENS);
+        // 64 u32 tokens = 256 bytes = 4 x 64-byte AVX-512 vectors
+        const __m512i p0 = _mm512_loadu_si512(reinterpret_cast<const void*>(p + 0));
+        const __m512i c0 = _mm512_loadu_si512(reinterpret_cast<const void*>(c + 0));
+        const __m512i p1 = _mm512_loadu_si512(reinterpret_cast<const void*>(p + 64));
+        const __m512i c1 = _mm512_loadu_si512(reinterpret_cast<const void*>(c + 64));
+        const __m512i p2 = _mm512_loadu_si512(reinterpret_cast<const void*>(p + 128));
+        const __m512i c2 = _mm512_loadu_si512(reinterpret_cast<const void*>(c + 128));
+        const __m512i p3 = _mm512_loadu_si512(reinterpret_cast<const void*>(p + 192));
+        const __m512i c3 = _mm512_loadu_si512(reinterpret_cast<const void*>(c + 192));
+        const __m512i d01 = _mm512_or_si512(_mm512_xor_si512(p0, c0), _mm512_xor_si512(p1, c1));
+        const __m512i d23 = _mm512_or_si512(_mm512_xor_si512(p2, c2), _mm512_xor_si512(p3, c3));
+        const __m512i dall = _mm512_or_si512(d01, d23);
+        if (_mm512_test_epi64_mask(dall, dall) != 0) {
+            break;
+        }
+    }
+#else
+    for (; b < max_blocks; ++b) {
+        if (std::memcmp(
+                prev_tokens + b * DS41_M4A_PREFIX_BLOCK_TOKENS,
+                cur_tokens + b * DS41_M4A_PREFIX_BLOCK_TOKENS,
+                DS41_M4A_PREFIX_BLOCK_TOKENS * sizeof(uint32_t)) != 0) {
+            break;
+        }
+    }
+#endif
+    return b;
+}
+
+ds41_status_t ds41_m4a_fast_parse_u32_tokens(
+    const uint8_t* json_inner_bytes,
+    size_t nbytes,
+    uint32_t* out_tokens,
+    size_t max_tokens,
+    size_t* out_count
+) {
+    if (!out_count || (nbytes > 0 && !json_inner_bytes) || (max_tokens > 0 && !out_tokens)) {
+        return DS41_ERR_INVALID_ARG;
+    }
+    *out_count = 0;
+    size_t i = 0;
+    auto skip_ws = [&]() {
+        while (i < nbytes) {
+            uint8_t ch = json_inner_bytes[i];
+            if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') ++i;
+            else break;
+        }
+    };
+    skip_ws();
+    if (i == nbytes) return DS41_OK;
+
+    size_t cnt = 0;
+    while (i < nbytes) {
+        uint8_t first = json_inner_bytes[i];
+        if (first < '0' || first > '9') return DS41_ERR_INVALID_ARG;
+        if (first == '0' && (i + 1 < nbytes) && json_inner_bytes[i + 1] >= '0' && json_inner_bytes[i + 1] <= '9') {
+            return DS41_ERR_INVALID_ARG; // RFC-8259 forbids leading zeros
+        }
+        uint64_t val = static_cast<uint64_t>(first - '0');
+        ++i;
+        while (i < nbytes) {
+            uint8_t d = json_inner_bytes[i];
+            if (d >= '0' && d <= '9') {
+                val = val * 10ULL + static_cast<uint64_t>(d - '0');
+                if (val > 0xFFFFFFFFULL) return DS41_ERR_INVALID_ARG;
+                ++i;
+            } else {
+                break;
+            }
+        }
+        if (cnt >= max_tokens) return DS41_ERR_OOM;
+        out_tokens[cnt++] = static_cast<uint32_t>(val);
+
+        // Fast common case: ", " or "," immediately following digit
+        if (i < nbytes && json_inner_bytes[i] == ',') {
+            ++i;
+            if (i < nbytes && json_inner_bytes[i] == ' ') ++i;
+            skip_ws();
+            if (i >= nbytes) return DS41_ERR_INVALID_ARG; // trailing comma invalid in RFC-8259
+        } else {
+            skip_ws();
+            if (i == nbytes) break;
+            if (json_inner_bytes[i] == ',') {
+                ++i;
+                skip_ws();
+                if (i >= nbytes) return DS41_ERR_INVALID_ARG;
+            } else {
+                return DS41_ERR_INVALID_ARG;
+            }
+        }
+    }
+    *out_count = cnt;
+    return DS41_OK;
+}
+
+int32_t ds41_m4a_has_mwaitx(void) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+    __asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0));
+    if (eax < 1u) return 0;
+    const bool is_amd = (ebx == 0x68747541u && edx == 0x69746e65u && ecx == 0x444d4163u); // "AuthenticAMD"
+    if (!is_amd) return 0;
+    __asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1));
+    if ((ecx & (1u << 31)) != 0u) return 0; // hypervisor present
+    __asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0x80000000u));
+    if (eax < 0x80000001u) return 0;
+    __asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0x80000001u));
+    return ((ecx & (1u << 29)) != 0u) ? 1 : 0;
+#else
+    return 0;
+#endif
+}
+
+int32_t ds41_m4a_wait_completion_u32(
+    const volatile uint32_t* mapped_word,
+    uint32_t required_fence,
+    int32_t tight_landing,
+    int32_t allow_mwaitx
+) {
+    if (!mapped_word) return 0;
+    auto is_done = [&](uint32_t seen) -> bool {
+        return static_cast<int32_t>(seen - required_fence) >= 0;
+    };
+    uint32_t seen = __atomic_load_n(const_cast<const uint32_t*>(mapped_word), __ATOMIC_ACQUIRE);
+    if (is_done(seen)) return 1;
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (allow_mwaitx && ds41_m4a_has_mwaitx()) {
+        // MONITORX (0F 01 FA) + MWAITX C0 hint EAX=0xF0, ECX=0x2 (timer enabled), EBX=75000 cycles (~20 us)
+        const void* addr = const_cast<const void*>(reinterpret_cast<const volatile void*>(mapped_word));
+        __asm__ __volatile__(
+            ".byte 0x0f, 0x01, 0xfa\n\t"
+            :
+            : "a"(addr), "c"(0u), "d"(0u)
+            : "memory"
+        );
+        seen = __atomic_load_n(const_cast<const uint32_t*>(mapped_word), __ATOMIC_ACQUIRE);
+        if (is_done(seen)) return 1;
+        const uint32_t hint_c0 = 0xF0u;
+        const uint32_t ext_timer = 0x2u;
+        const uint32_t cycles = tight_landing ? 15000u : 75000u;
+        __asm__ __volatile__(
+            ".byte 0x0f, 0x01, 0xfb\n\t"
+            :
+            : "a"(hint_c0), "b"(cycles), "c"(ext_timer)
+            : "memory"
+        );
+        seen = __atomic_load_n(const_cast<const uint32_t*>(mapped_word), __ATOMIC_ACQUIRE);
+        return is_done(seen) ? 1 : 0;
+    }
+    const int outer_iters = tight_landing ? 2048 : 64;
+    const int inner_pauses = tight_landing ? 4 : 16;
+    for (int o = 0; o < outer_iters; ++o) {
+        for (int p = 0; p < inner_pauses; ++p) {
+            _mm_pause();
+        }
+        seen = __atomic_load_n(const_cast<const uint32_t*>(mapped_word), __ATOMIC_ACQUIRE);
+        if (is_done(seen)) return 1;
+    }
+#endif
+    seen = __atomic_load_n(const_cast<const uint32_t*>(mapped_word), __ATOMIC_ACQUIRE);
+    return is_done(seen) ? 1 : 0;
 }
 
 } // extern "C"

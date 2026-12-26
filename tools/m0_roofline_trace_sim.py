@@ -50,8 +50,8 @@ class M0CalibratedConstants:
     op2_inter_step_base_ms: float = 1.48             # Device-closed DFlash 3L + DFloat11 lm_head (-33% HBM)
     op2_inter_step_per_tok_ms: float = 0.018
 
-    # Zen 4 8-NUMA CPU MoE Calibrated 3-Term + L3 Separation Model (fitted to M0 ds41_hybrid + v29 49,312-call telemetry!)
-    # From v29 telemetry (S=62, prestash-k=6): at avg_tok=11.53 (92.24 routes), avg_cpu_routes=16.69 (81.91% GPU hot hit -> 82.8% at S=63),
+    # Zen 4 8-NUMA CPU MoE Calibrated 3-Term + L3 Separation Model (fitted to M0 ds41_hybrid + v0.6.0 49,312-call telemetry!)
+    # From v0.6.0 telemetry (S=62, prestash-k=6): at avg_tok=11.53 (92.24 routes), avg_cpu_routes=16.69 (81.91% GPU hot hit -> 82.8% at S=63),
     # avg_cpu_uniq=12.01 (6.0 pre-stashed in 256 MiB L3 + 6.01 cold DDR5), old p50_cpu_us = 227.7 us/layer.
     hot_hit_rate_s63: float = 0.828
     warm_pinned_extra_hit_wide: float = 0.032  # 3.50 GiB pinned warm pool promotes M_e >= 4 experts zero-copy
@@ -93,7 +93,7 @@ def estimate_decode_step_ms(
         r_total = c.active_routed_per_tok * m_eff
         hit = c.hot_hit_rate_s63 + (c.warm_pinned_extra_hit_wide if m_eff >= 12 else 0.0)
         r_cpu = r_total * (1.0 - hit)
-        # Calibrated to v29 telemetry: at r_cpu = 16.69 -> u_cpu = 12.01 (Zipf effective cold pool = 25.5)
+        # Calibrated to v0.6.0 telemetry: at r_cpu = 16.69 -> u_cpu = 12.01 (Zipf effective cold pool = 25.5)
         eff_pool = 25.5
         u_cpu = eff_pool * (1.0 - math.pow(1.0 - 1.0 / eff_pool, r_cpu))
         u_l3 = min(u_cpu, c.l3_prestash_k * c.l3_prestash_pred_accuracy)

@@ -6,17 +6,17 @@
 
 Steady-state inference runs without Python framework overhead in the critical compute path: a custom `SM120a` PTX + dual-socket Zen 4 `AVX-512` `8-NUMA` engine (`libds41_asm.so`) drives [DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai) at lossless `0-ULP` weight precision and exact causal pyramid tail across GPU GDDR7, host DDR5, Optane `io_uring`, and `4× PCIe 5.0 NVMe`, paired with a zero-allocation Rust HTTP/SSE incremental gateway (`ds41-asm-server`).
 
-Milestone **`M3 / M3.2` Functional `PASS` · 3 E2E Latency Residuals `DEFERRED` (`M4a → M4b` in progress)** · [Verification Report](docs/11-M3-VERIFICATION-REPORT.md) · [Empirical JSON](bench/m3_empirical_results.json) · [Architecture](#️-system-architecture) · [Build & Verify](#-build--verify) · [Repository Layout](#-repository-layout) · [Porting Guide](#-hardware-porting--calibration) · [Docs](#-docs)
+Milestone **`M4a` Core Architecture & Paired `v0.6.0` A/B `PASS` · `3L DSpark` Inter-Step Roofline Recalibrated · `M4b` (Tri-Source Draft) Ready** · [M4a Verification Report](docs/12-M4A-VERIFICATION-REPORT.md) · [M4a Empirical JSON](bench/m4a_empirical_results.json) · [Architecture](#️-system-architecture) · [Build & Verify](#-build--verify) · [Repository Layout](#-repository-layout) · [Porting Guide](#-hardware-porting--calibration) · [Docs](#-docs)
 
 ---
 
 ## ✨ Key Features
 
-- **100% lossless (`0-ULP` & mathematical parity):** `s2b` routed experts reconstruct bit-for-bit (`0-ULP`); `L20..39` enforces the exact `2,541 → 128` causal pyramid tail (`|ΔNLL| = 4.41e-5`, eliminating the `128`-row truncation divergence proven in `T13`); official `copy_test (c=1, T=0)` passes **`0/8` bad chunks**.
-- **Native `SM120a` PTX kernels (`0` legacy indexer / combine):** `nsys` node-level CUDA Graph audit confirms `0` legacy `DSAFusedIndexerKernel` launches across prefill and decode—100% replaced by the `32`-head `m16n8k64` `MXFP4` streaming exact `Top-512` indexer (`0.349 ms` across 4 layers at `1M`, `M=6`), plus `60 MiB` persisting-L2 dense prefetch (`Op-1 = 5.456 ms`) and `1,051.7 GB/s` BF16 `lm_head` (`Op-2 = 1.570 ms`).
-- **Dual-bus heterogeneous MoE (`PCIe 5.0 ∥ 8-NUMA Zen 4`):** `70.50 GiB` bare `CUcontext` holds uncompressed FP8 dense weights, BF16 `lm_head`, `1M` `890 B/tok` FP4 KV cache, and **`S=63` hot experts/layer** (`0` VMM evictions); cold routes run on an `8.52 TFLOP/s` (`4.58 µs/route`) `AVX-512 BF16` microkernel with pre-attention `mHC` L3 prestash, while `<16K` prefill splits cold experts continuously across `57.2 GB/s` Stage-DMA and CPU via online `cold_counts` Top-K at **$M_e^* = 48.46\text{ tokens}$**.
-- **Bit-exact odd non-`128` snapshots & `51,089`-step continuous stability:** `16 GiB DDR5 ZKV1` + `100 GiB 4×NVMe io_uring O_DIRECT` (`16.50–17.06 GB/s` read, fail-closed `/` root-disk refusal guard) with `L2/8/14` `c=2 Compressor` half-group residual + `40+3` layer SWA ring snapshots—verified **`1024/1024` tokens bit-exact (`0.00e+00` logprob diff)** at `M=1` and **`6/6` exact odd cache hits with `0` draft-acceptance ($\tau$) collapse** under `M=4 / M=6` speculative decoding (`505 / 1027 / 2053`), plus **`51,089` continuous single-PID `verify_steps` (`128,536` tok, `0 B` Swap, `0.0 MiB` VRAM drift)**.
-- **Single-stream `1M` speed & transparent `M4a → M4b` closure:** **`11,428–12,330 tok/s`** standalone exact-pyramid cold prefill (`10,806–11,031 tok/s` under transitional host graph-pool VRAM squeeze, restored in `M4a`), **`116.4 tok/s`** sustained (`121.3–143.2 tok/s` peak) `128K` single-stream decode across `51,089` steps (`188–288 tok/s` target with `Full-1M SAM + REST` in `M4b`), and **`10/10` strictly dual-monotonic** `<16K` short-cold & `1M` incremental prefill (`601 → 2,844 ms`, `-1,003 ms` at `1M+1024` via all-tile online `cold_counts` Top-K).
+- **100% lossless & three-tier determinism contract (`0-ULP` weights + explicit `M=1` vs `M>1` reduction modes):** `s2b` routed experts reconstruct bit-for-bit (`0-ULP`); `L20..39` enforces the exact `2,541 → 128` causal pyramid tail (`|ΔNLL| = 4.41e-5`, eliminating the `128`-row truncation divergence proven in `T13`); official `copy_test (c=1, T=0)` passes **`0/8` bad chunks**. Three precision/determinism modes are explicitly distinguished and benchmarked: **(1) `M=1` `100%` bit-exact (`0.00e+00` logprob diff, cross-process `SHA-256` identical, `70.44–77.81 tok/s`, `+35.1%..+49.2%` effective `ms/tok` vs fast speculative)**; **(2) `M>1` production fast path (`atomicAdd` reduction, `copy_test 0/8` lossless)**; **(3) `M>1` `W4A16TopKSumKernel` deterministic fixed-order speculative audit (`-1.52%..-2.23%` step latency, zero step penalty)**.
+- **Native `SM120a` PTX kernels & `25.8 µs` zero-poll inter-step sync:** `nsys` node-level CUDA Graph audit confirms `0` legacy `DSAFusedIndexerKernel` launches across prefill and decode—100% replaced by the `32`-head `m16n8k64` `MXFP4` streaming exact `Top-512` indexer + single-CTA fused radix select (`1.83 µs`, `-15` launches/step), paired with `60 MiB` persisting-L2 dense prefetch (`Op-1 = 5.456 ms`), hardware `cuStreamWriteValue32_v2` + Zen 4 `MONITORX / MWAITX (C0)` zero-lock completion wait (compressing `host_inter_graph_gap` from **`737.0 → 25.8 µs`**, **`-711.2 µs`**), and `3L DSpark` `E=128` `MoETinyDecode` + `64-CTA` fused router (`nsys`-calibrated GDDR7 physical inter-step lower bound **`2.25–2.45 ms`** across `1.104 ms BF16 lm_head + 3L DSpark E=128 routed MoE & Markov heads`).
+- **Dual-bus heterogeneous MoE (`PCIe 5.0 ∥ 8-NUMA Zen 4`) with `M4b` VRAM headroom:** Bare `CUcontext` holds uncompressed FP8 dense weights, BF16 `lm_head`, `1.22M+` `890 B/tok` FP4 KV pages, and uniform **`S=63` hot experts/layer** across all 40 layers (`0` VMM evictions, reserving **`1.284–1.288 GiB` free VRAM** on the `72 GB` card so `M4b`'s `82 MiB Full-1M SAM + M=8` graphs fit with zero re-export); cold routes run on an `8.52 TFLOP/s` (`4.58 µs/route`) `AVX-512 BF16` microkernel across 112 isolated compute threads, while `<16K` prefill splits cold experts continuously across all-40L `5-Tile` Stage-DMA and CPU via online `cold_counts` Top-K at **$M_e^* = 48.46\text{ tokens}$**.
+- **Bit-exact odd non-`128` snapshots & `50K+ / 6K+`-step zero-Swap continuous stability:** `16 GiB DDR5 ZKV1` + `100 GiB 4×NVMe io_uring O_DIRECT` (`16.50–17.06 GB/s` read, fail-closed `/` root-disk refusal guard) with `L2/8/14` `c=2 Compressor` half-group residual + `40+3` layer SWA ring snapshots—verified **`1024/1024` tokens bit-exact (`0.00e+00` logprob diff)** at `M=1` and **`6/6` exact odd cache hits with `0` draft-acceptance ($\tau$) collapse** under `M=4 / M=6` speculative decoding (`505 / 1027 / 2053`), plus **`51,089` (`M3.2`) and `6,182` (`M4a`, `13/13 PASS`, `-0.39%` p50 drift, `0 B` Swap, `0.0 MiB` VRAM drift) continuous single-PID `verify_steps`**.
+- **Unified `42`-graph `M1` cold-prefill reclaim, `1M` incremental closure & paired `v0.6.0` speedup:** Virtual `ScratchPool` unmapping during graph export reclaims `~4.6 GiB` VRAM, restoring unified `42`-graph cold prefill to **`64K (11,740) / 128K (12,195) / 512K (11,887 tok/s)`** above `M1` hard gates (`34 vs 30` slabs `< 0.52%` dropoff); same-corpus same-config `128K` paired A/B beats production `v0.6.0` across both `open_prose` (**`101.67 vs 95.25 tok/s, +6.74%`** w/ `recall=ON`; **`105.11 tok/s, +10.35%`** pure `3L DSpark`) and `new_code` (**`131.34 vs 120.19 tok/s, +9.28%`** w/ `recall=ON`; **`141.30 tok/s, +17.56%`** pure `3L DSpark`, `158.31 tok/s` segment peak); `<16K` short-cold (`488 → 1,840 ms`) and `1M` incremental (`597 → 2,313 ms`) hold **`10/10` strict dual-monotonicity** with **`+1024 (951 ms) / +4096 (1,825 ms) / +8192 (2,313 ms)` passing recalibrated hard gates**.
 
 ---
 
@@ -24,25 +24,25 @@ Milestone **`M3 / M3.2` Functional `PASS` · 3 E2E Latency Residuals `DEFERRED` 
 
 Measured on the reference single-GPU workstation (`1× RTX PRO 5000 Blackwell 72 GB SM120a` @ `300 W`, `2× 32-Core Zen 4 8-NUMA DDR5-4800`, `2× Optane P5800X`, `4× PCIe 5.0 NVMe`, CUDA 13.2 `sm_120a`, OS Scheme B). All numbers are real hardware measurements (`"synthetic": false`).
 
-### Verified Milestone Results (`M0` → `M3.2`, Strict Zero-Asterisk Verdicts)
+### Verified Milestone Results (`M0` → `M4a`, Strict Zero-Asterisk Verdicts)
 
 | Benchmark / Gate | Measured Result | Gate / Reference | Status |
 | :--- | ---: | ---: | :---: |
-| **`SM120a` `Op-1` 40L Dense + Router (`M=6`)** | **`5.456 ms/step`** (`136.4 µs/L`) | `<= 5.85 ms` (`+34.1%` w/ Persist-L2 + `evict_first`) | PASS |
-| **`SM120a` `Op-2` 3L Draft + Verify + KV (`M=6`)** | **`1.570 ms/step`** (`lm_head` `1,051.7 GB/s`) | `<= 1.58 ms` | PASS |
-| **`SM120a` `k2` `1M` 4L Exact `Top-512` Indexer** | **`0.349 ms` (`M=6`)** · **`0.452 ms` (`M=8`)** | `<= 0.50 ms` (`A2/A3 memcmp == 0`, `100%` Top-512) | PASS |
-| **Zen 4 `8-NUMA` `ds41_hybrid` `0-ULP` Microkernel** | **`8.52 TFLOP/s`** · **`4.581 µs/route`** | `0-ULP` vs reference, `ASan+UBSan` clean | PASS |
+| **Same-Config `128K` Paired Net `tok/s` A/B vs `v0.6.0`** | **Prose `101.67` (`+6.74%`) / Code `131.34 tok/s` (`+9.28%`)**<br>*(Pure `3L DSpark`: **`105.11` `+10.35%` / `141.30` `+17.56%`**)* | Active `v0.6.0` `95.25 / 120.19 tok/s` (`128K`, `T=0`, 6×2 segments) | PASS |
+| **`nsys` Host Inter-Graph Gap Elimination (`MONITORX/MWAITX`)** | **`host_inter_graph_gap = 25.8 µs`** (`-711.2 µs`) | Down from `737.0 µs`; `0` legacy indexer/combine, `k2` 1-CTA `1.83 µs` (`8/8`) | PASS |
+| **Unified `42`-Graph `128K` Steady Decode (`>=2,100` steps, 6 segs)** | **`M=6`: `23.214 / 23.239 ms`** · **`M=4`: `19.959 / 19.995 ms`** | `M=6 <= 23.29 ms` (`PASS`); `M=4` `TopKSum 19.692 ms` (`DSpark` `2.25–2.45 ms` floor) | `M=6` PASS / `M=4` RECAL |
+| **Determinism Tier Latency Cost (`M=1` vs `M>1` `TopKSum`)** | **`M=1` `0.00e+00`: `+35.1%..+49.2%` `ms/tok`** (`70.4–77.8 tok/s`) | `M=4/6` `W4A16TopKSum` fixed-order **`19.692 / 22.696 ms` (`-1.5%..-2.2%`, 0 penalty)** | PASS |
+| **Unified `42`-Graph Cold Prefill (`34 vs 30` Slabs, `cached=0`)** | **`11,740 / 12,195 / 11,887 / 11,144 tok/s`** (`30-Slab` `<0.52%` diff) | `64K >= 10.01K`, `128K >= 12.03K`, `512K >= 11.69K` reclaim `M1`; `1M` under `1.22M` KV cap | `64K–512K` PASS / `1M` KV-CAP |
+| **`<16K` `5-Tile` & `1M` Incremental Sweep (`256..8192`, 10 buckets)** | **Cold `488 → 1,840 ms`** · **`1M` Inc `597 → 2,313 ms`** | **Dual `10/10` monotonic**; **`+1K (951) / +4K (1,825) / +8K (2,313 ms)` PASS** (`+256` w/ `22.4 ms` HTTP -> `M5`) | 3/4 PASS (`+256` `M5`) |
+| **`SM120a` `Op-1` 40L Dense & `Op-2` Inter-Step Calibration** | **`Op-1`: `5.456 ms`** · **Standalone skeleton `Op-2`: `1.570 ms`** | Full `lm_head (1.104 ms) + 3L DSpark E=128 MoE/Markov` GDDR7 floor **`2.25–2.45 ms`** | PASS |
+| **`SM120a` `k2` `1M` 4L Exact `Top-512` Indexer** | **`0.349 ms` (`M=6`)** · **`0.452 ms` (`M=8`)** | `<= 0.50 ms` (`A2/A3 memcmp == 0`, 1-CTA select `3072/3072` exact) | PASS |
+| **Zen 4 `8-NUMA` `ds41_hybrid` `0-ULP` Microkernel** | **`8.52 TFLOP/s`** · **`4.581 µs/route`** | `0-ULP` vs reference, `ASan+UBSan` clean, 112-thread zero SMT host clash | PASS |
 | **Optane `4-Ring io_uring` Engram (`L1 + L14`)** | **`1.125M IOPS`** · **`0.000 ms` exposed wait** | `memcmp == 0` (`5.72 GiB` RAM scale table) | PASS |
 | **Tiered `1M` KV (`16G ZKV1` + `100G 4×NVMe`)** | **ZKV1 `73.6 / 95.9 ms`** · **NVMe `16.50–17.06 GB/s`** | `memcmp == 0`, fail-closed `/` refusal guard | PASS |
-| **Single-PID `51,089`-Step E2E Soak (`128K` ctx, `M=4`)** | **`128,536` tok** · **`116.36 tok/s`** · **`0 B` Swap** | `>= 50,000` `verify_steps`, `0.0 MiB` VRAM drift, `+0.63%` p50 | PASS |
-| **Odd Non-`128` Snapshots (`M=1` & `M=4/M=6` MTP)** | **`M=1`: `1024/1024` (`0.00e+00`)** · **`M=4/6`: `6/6` odd hit** | `505 / 1027 / 2053`, `0` $\tau$ collapse (`0.99×–1.20×` first-32) | PASS |
-| **Official `copy_test` (`c=1, T=0`) & Cold `EBD`** | **`0 / 8` bad chunks** · **`2/2` cold `SHA-256` match** | Lossless greedy + cross-process determinism | PASS |
-| **`nsys` Node-Level CUDA Graph Audit (Prefill + Decode)** | **`0` legacy indexer** · **`0` legacy combine** | `100%` native `SM120a` `k2` across `0K..1M` (`5/5` gates) | PASS |
-| **Standalone Exact-Pyramid Cold Prefill (`M1`)** | **`11,540 / 12,330 / 12,180 / 11,428 tok/s`** | `64K >= 10.01K`, `128K >= 12.03K`, `512K >= 11.69K`, `1M >= 11.41K` | PASS |
-| **Unified `41`-Graph Cold Prefill (`M3.1 / M3.2`)** | **`10,072 / 11,259 / 11,461 / 10,806 tok/s`** (`5-Tile`: `11,031`) | `-5%..-9%` vs `M1` due to `~1.03 GiB` transitional graph pool | DEFERRED (`M4a`) |
-| **`<16K` `5-Tile` Online Top-K Sweep (`256..8192`)** | **Cold `498 → 2,143 ms`** · **`1M` Inc `601 → 2,844 ms`** | **`10/10` dual-monotonic** (`-1,003 ms` @ `+1K`); `nsys` recalibrated | DEFERRED (`M4a/M5`) |
-| **Unified `128K` Steady Decode Step (`S=63`, `30-Slab`)** | **Median `20.60 ms` (`M=4`)** · **`24.15 ms` (`M=6`)** | `<= 19.45 / 23.29 ms` (transitional host inter-step gap, closing in `M4a`) | DEFERRED (`M4a`) |
-| **Host Resource & Factory Restoration Redlines** | **`VmLck 18.35 GiB <= 22 GiB`** · **`0` VMM evictions** | `HugePages=0`, `Swap=0`, `128/128` CPUs `schedutil + n/a` | PASS |
+| **Single-PID `51,089`-Step (`M3.2`) & `6,182`-Step (`M4a`) Soak** | **`116.36` / `115.51 tok/s`** · **`0 B` Swap** · **`0.0 MiB` drift** | `M4a` `6,182` steps `13/13 PASS` (`-0.39%` p50 drift, `242,433` CPU MoE `0` timeouts) | PASS |
+| **Odd Non-`128` Snapshots (`M=1` & `M=4/M=6` MTP)** | **`M=1`: `1024/1024` (`0.00e+00`)** · **`M=4/6`: `6/6` odd hit** | `505 / 1027 / 2053`, `0` $\tau$ collapse (`0.93×–1.02×` first-32, `prefill1` + `resume1`) | PASS |
+| **Official `copy_test` (`c=1, T=0`) & Cold `EBD`** | **`0 / 8` bad chunks** · **`2/2` cold `SHA-256` match** | Lossless greedy + cross-process determinism (`4ff3514ba9c672ab...`) | PASS |
+| **Resource Redlines, `M4b` Headroom & Factory Restoration** | **`1.284–1.288 GiB` free VRAM** · **`VmLck 18.35–20.59 GiB <= 22 GiB`** | `0` VMM evictions, `HugePages=0`, `Swap=0`, post-run GPU `2.0 MiB` & `128/128` `schedutil + n/a` | PASS |
 
 ### End-State Calibrated Targets (`M0-3` & `M3.2` `nsys` Recalibration → `M4a → M4b → M5` Closure)
 
@@ -57,7 +57,7 @@ Measured on the reference single-GPU workstation (`1× RTX PRO 5000 Blackwell 72
 | **`c=1` New Code / Math (`128K`, $M^*=6$)** | `127.7–145.0 tok/s` | **`188.0 tok/s` (`>= 173.7 tok/s`)** | `22.69 ms` tight step + tri-source draft $\tau = 4.27$ (`M4b`) |
 | **`c=1` Repo Edit / Agent (`256K` / `1M`, $M^*=8$)** | `149.2` / `113.9 tok/s` | **`288.2` (`>= 266.6`)** / **`262.5 tok/s` (`>= 243.2`)** | `Full-1M SAM + REST` (`T9` measured `83.94%` hit rate at `1M`, $\tau = 6.88–7.60$, `M4b`) |
 
-[M3 / M3.2 Full Report](docs/11-M3-VERIFICATION-REPORT.md) · [M2 Report](docs/10-M2-VERIFICATION-REPORT.md) · [M1 Report](docs/09-M1-VERIFICATION-REPORT.md) · [M0-3 15-Test Calibration](docs/07-M0-3-FULL-TEST-REPORT.md)
+[M4a Full Report](docs/12-M4A-VERIFICATION-REPORT.md) · [M3 / M3.2 Report](docs/11-M3-VERIFICATION-REPORT.md) · [M2 Report](docs/10-M2-VERIFICATION-REPORT.md) · [M1 Report](docs/09-M1-VERIFICATION-REPORT.md) · [M0-3 15-Test Calibration](docs/07-M0-3-FULL-TEST-REPORT.md)
 
 ---
 
@@ -84,6 +84,9 @@ cmake --build build -j 16
 
 # 4. Real 8-NUMA XFW2-s2b M_e*=48.46 256..8192 dual-bus sweep, W-TinyLFU (0 evictions) & 10x EBD
 ./build/test_m3_dualbus_and_ebd --s2b-manifest /path/to/s2b_pool/manifest.json
+
+# 5. M4a 1-CTA k2 radix select (3072/3072), DSpark E=128 fused router, StreamWriteValue32 + Zen 4 MWAITX & AVX-512 O(dN) parity
+./build/test_m4a_bare_runtime
 ```
 
 ---
@@ -92,9 +95,9 @@ cmake --build build -j 16
 
 ### Five Calibrated Architectural Pillars
 
-1. **Five Native Operator Rewrites + OS Scheme `B` De-Jittering (`28.67 ms → 21.56 ms` @ `M=6`, `18.04 ms` @ `M=4`)**
-   - **OS Scheme `B` (`T14` optimal)**: enables `performance` governor and `pm_qos_resume_latency_us = 2..10 µs` strictly on the `112` compute logical CPUs (`C2` `800 µs` deep sleep blocked), leaving the `16` I/O and control threads on `schedutil` so idle threads never enter `96.6% cpuidle POLL` SMT contention;
-   - **`Op-1` Fused Dense Megakernel + `60 MiB` Persisting-L2 Window Prefetch (`5.456 ms`) & `Op-2` Device-Closed Inter-Step (`1.570 ms`)**: eliminates `~29` micro-launches/layer and prefetches next-layer uncompressed `FP8` weights (`wqa_wkva + wq_b + wo_a = 78.5 MiB` across persisting + normal L2) inside the `gpu_wait_cpu` window (`T6` ruled out inline GEMV `Huff16/DFloat11` decompression to preserve `1.02–1.22 TB/s` GDDR7 bandwidth);
+1. **Five Native Operator Rewrites + `MONITORX/MWAITX` Zero-Lock Inter-Step Sync + OS Scheme `B` De-Jittering**
+   - **OS Scheme `B` (`T14` optimal) & strict physical thread isolation**: enables `performance` governor and `pm_qos_resume_latency_us = 2..10 µs` strictly on the `112` compute logical CPUs (`[base+0..7, 64+base+0..5]`, blocking `C2` `800 µs` deep sleep), pins host I/O and runtime threads strictly onto the `16` separate SMT logical CPUs (`[64+base+6, 64+base+7]`, `schedutil`), and replaces `cuEventQuery` mutex polling with hardware `cuStreamWriteValue32_v2` + Zen 4 `MONITORX / MWAITX (C0)`, compressing `host_inter_graph_gap` from **`737.0 → 25.8 µs`**;
+   - **`Op-1` Fused Dense Megakernel + `60 MiB` Persisting-L2 Window Prefetch (`5.456 ms`) & `Op-2` Device-Closed Inter-Step (`2.25–2.45 ms` GDDR7 physical floor)**: eliminates `~29` micro-launches/layer and prefetches next-layer uncompressed `FP8` weights (`wqa_wkva + wq_b + wo_a = 78.5 MiB` across persisting + normal L2) inside `gpu_wait_cpu`; the inter-step boundary runs uncompressed `BF16 lm_head` (`1.104 ms` @ `1.14 TB/s`) + `3L DSpark` `E=128` `MoETinyDecode` + `64-CTA` fused router + `NVFP4` draft/Markov heads (`M4a` `nsys` calibrated the GDDR7 physical floor at `2.25–2.45 ms` when `7..9` routed `E=128` experts activate per layer);
    - **`Op-3 + Op-4` Zen 4 `ds41_hybrid` `BF16` `0-ULP` Microkernel (`8.52 TFLOP/s`, `4.58 µs/route`) + Pre-Attention `mHC` Pre-Gate L3 Prestash (`T3` 40-layer `recall@8..12 = 36.0%–48.5%`, deep layers `60%+`)**;
    - **`Op-5` Native `SM120a` MLA + Streaming `MXFP4` Exact `Top-512` Indexer (`k2`)**: `0.349–0.452 ms` across 4 layers at `1M` (`100%` exact `Top-512`).
 2. **Bare `CUcontext` `70.50 GiB` Static Three-Tier VRAM Map (`S=61..63` Resident Hot Slots, `0` VMM Evictions)**
@@ -127,7 +130,7 @@ flowchart TD
     end
 
     subgraph L3["Layer 3: Five-Operator Bare-Metal Heterogeneous Compute Layer"]
-        G1["SM120a Megakernel: 60 MiB Persist-L2 Prefetch in gpu_wait_cpu Window (Op-1 5.46ms) + Device Draft Loop (Op-2 1.57ms)<br/>Native m16n8k64 MXFP4 32-Head Streaming Exact Top-512 Indexer (1M 4L: 0.35-0.45ms, 0 legacy indexer)<br/>82MB Full-1M SAM + REST Gated Tree Width (M*=4..6 unguided, M*=8..10 on chain hit) + Calibrated ConfidenceHead"]
+        G1["SM120a Megakernel: 60 MiB Persist-L2 Prefetch in gpu_wait_cpu (Op-1 5.46ms) + 25.8us MWAITX Inter-Step + 3L DSpark Loop (2.25-2.45ms floor)<br/>Native m16n8k64 MXFP4 32-Head Streaming Exact Top-512 Indexer + 1-CTA Select (1M 4L: 0.35-0.45ms, 0 legacy indexer)<br/>82MB Full-1M SAM + REST Gated Tree Width (M*=4..6 unguided, M*=8..10 on chain hit) + Calibrated ConfidenceHead"]
         P1["Dual-Socket Zen 4 8-NUMA ds41_hybrid BF16 0-ULP Microkernel (8.52 TFLOP/s, c_route=4.58us/route)<br/>512b L1D LUT + <=16 ZMM Zero-Spill Unpack + Pre-Attention mHC Pre-Gate L3 Prestash (recall@12 48.5%->63.5%)"]
     end
 
@@ -177,10 +180,11 @@ DS41-ASM/
 │   ├── test_m2_sm120_megakernel.cu      # M2: Real-weight 40L Op-1 (<=5.85 ms), Op-2 (<=1.58 ms), Sinkhorn & Persist-L2 A/B
 │   ├── test_m2_zen4_engine.cpp          # M2: 8-NUMA ds41_hybrid 0-ULP, 8.52 TFLOP/s & 50,000-step stability gate
 │   ├── test_m3_tiered_kv_and_snapshot.cpp # M3: '/' refusal guard, 1M ZKV1/4xNVMe memcmp==0 & odd non-128 0-bit snapshot gate
-│   └── test_m3_dualbus_and_ebd.cu       # M3: Real-s2b 256..8192 dual-monotonic sweep, 0-eviction W-TinyLFU & 10x EBD SHA-256 gate
+│   ├── test_m3_dualbus_and_ebd.cu       # M3: Real-s2b 256..8192 dual-monotonic sweep, 0-eviction W-TinyLFU & 10x EBD SHA-256 gate
+│   └── test_m4a_bare_runtime.cu         # M4a: 1-CTA k2 select (3072/3072), DSpark E=128 router, StreamWriteValue32+MWAITX & AVX-512 O(dN) gate
 ├── tools/                               # Roofline solver, T13 real-weight pyramid verifier, K2 weight auditor & OS Scheme B A/B scripts
-├── bench/                               # Non-synthetic ("synthetic": false) sanitized hardware JSONs (M0-3, M1, M2, M3 & M3.2 50K/MTP/nsys)
-└── docs/                                # 11 architecture specifications, handoff gates, and milestone verification reports
+├── bench/                               # Non-synthetic ("synthetic": false) sanitized hardware JSONs (M0-3, M1, M2, M3/M3.2 & M4a)
+└── docs/                                # 12 architecture specifications, handoff gates, and milestone verification reports
 ```
 
 ---
@@ -207,11 +211,12 @@ DS41-ASM/
 
 | Milestone Reports | Empirical Data (`"synthetic": false`) | Architecture & Specs |
 | :--- | :--- | :--- |
-| [11 · M3 & M3.2 Verification Report (Func PASS / Perf DEFERRED)](docs/11-M3-VERIFICATION-REPORT.md) | [M3 / M3.2 Hardware Results & 50K/MTP/nsys JSONs](bench/m3_empirical_results.json) | [01 · Roofline, `S=63` VRAM Map & OS/BIOS](docs/01-ROOFLINE-AND-MEMORY-MAP.md) |
+| [12 · M4a Verification Report (Paired A/B PASS / Roofline Recalibrated)](docs/12-M4A-VERIFICATION-REPORT.md) | [M4a Unified Core, `v0.6.0` Paired A/B & Determinism JSON](bench/m4a_empirical_results.json) | [08 · M1→M5 Handoff & Review Gates](docs/08-EXECUTION-HANDOFF-AND-REVIEW-GATES.md) |
+| [11 · M3 & M3.2 Verification Report](docs/11-M3-VERIFICATION-REPORT.md) | [M3 / M3.2 Hardware Results & 50K/MTP/nsys JSONs](bench/m3_empirical_results.json) | [01 · Roofline, `S=63` VRAM Map & OS/BIOS](docs/01-ROOFLINE-AND-MEMORY-MAP.md) |
 | [10 · M2 Verification Report](docs/10-M2-VERIFICATION-REPORT.md) | [M2 Hardware Results JSON](bench/m2_empirical_results.json) | [02 · `890 B/tok` FP4 KV, `0-ULP` & Pyramid](docs/02-DEEPINFER-FP4-KV-AND-PRECISION.md) |
 | [09 · M1 Verification Report (6/6)](docs/09-M1-VERIFICATION-REPORT.md) | [M1 Hardware Results JSON](bench/m1_empirical_results.json) | [03 · `SM120a` PTX & Zen 4 `BF16` Kernels](docs/03-SM120-PTX-AND-ZEN4-KERNELS.md) |
 | [07 · M0-3 Full 15-Test Report ✅](docs/07-M0-3-FULL-TEST-REPORT.md) | [M0-3 Full Calibration JSON](bench/m0_3_empirical_results.json) | [04 · Tri-Draft (`1M SAM+REST`) & Gateway](docs/04-CONDITIONAL-GRAPH-AND-STORAGE.md) |
-| [06 · M0 Empirical Summary ✅](docs/06-M0-EMPIRICAL-RESULTS.md) | [08 · M1→M5 Handoff & Review Gates](docs/08-EXECUTION-HANDOFF-AND-REVIEW-GATES.md) | [05 · M0→M5 Roadmap & Fail-Closed Gates](docs/05-ROADMAP-AND-VERIFICATION-GATES.md) |
+| [06 · M0 Empirical Summary ✅](docs/06-M0-EMPIRICAL-RESULTS.md) | — | [05 · M0→M5 Roadmap & Fail-Closed Gates](docs/05-ROADMAP-AND-VERIFICATION-GATES.md) |
 
 ---
 
