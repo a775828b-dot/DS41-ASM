@@ -1470,6 +1470,411 @@ ds41_status_t ds41_m4a_fused_stochastic_verify_ws_sm120(
     void*           cuda_stream
 );
 
+// ============================================================================
+// 10. M4b: Tri-Source Lossless Draft Engine (<= 82 MiB Device Full-1M SAM +
+//          256-512 MiB Pageable Host REST Dual-Corpus + Session N-gram Prior) &
+//          T8 10-Bin Isotonic Calibrated Dynamic Tree-Width SpecInfer (M*=4..10)
+// ============================================================================
+#define DS41_M4B_SAM_MAX_TOKENS          1048576
+#define DS41_M4B_SAM_MAX_NODES           2097156
+#define DS41_M4B_SAM_MAX_VRAM_BYTES      (82ULL * 1024ULL * 1024ULL)
+#define DS41_M4B_REST_MIN_BYTES          (256ULL * 1024ULL * 1024ULL)
+#define DS41_M4B_REST_MAX_BYTES          (512ULL * 1024ULL * 1024ULL)
+#define DS41_M4B_REST_DEFAULT_BYTES      (288ULL * 1024ULL * 1024ULL)
+#define DS41_M4B_MIN_RETRIEVAL_NGRAM     6
+#define DS41_M4B_MAX_RECALL_CHAIN        16
+#define DS41_M4B_MAX_TREE_WIDTH          16
+#define DS41_M4B_NARROW_M_MIN            4
+#define DS41_M4B_NARROW_M_MAX            6
+#define DS41_M4B_WIDE_M_MIN              8
+#define DS41_M4B_WIDE_M_MAX              10
+#define DS41_M4B_IDLE_IO_SMT_COUNT       16
+
+/* Canonical 16 non-compute idle SMT logical CPUs on Dual-Socket 64C/128T Zen 4 8-NUMA:
+ * [70, 71, 78, 79, 86, 87, 94, 95, 102, 103, 110, 111, 118, 119, 126, 127].
+ * Zero overlap with the 112 ds41_hybrid compute CPUs ([base+0..7, 64+base+0..5]). */
+ds41_status_t ds41_m4b_get_idle_io_smt_cpus(int32_t out_cpus[DS41_M4B_IDLE_IO_SMT_COUNT]);
+int32_t ds41_m4b_is_idle_io_smt_cpu(int32_t logical_cpu);
+
+/* 10.1 Host 256-512 MiB Pageable-Memory REST Dual-Corpus Suffix Index (0 VmLck!). */
+typedef enum ds41_m4b_rest_source_e {
+    DS41_REST_SRC_NONE = 0,
+    DS41_REST_SRC_REPO = 1,
+    DS41_REST_SRC_SESSION_OUT = 2
+} ds41_m4b_rest_source_t;
+
+typedef struct ds41_m4b_rest_config_s {
+    uint64_t target_pageable_bytes;  /* 256..512 MiB (0 uses DS41_M4B_REST_DEFAULT_BYTES) */
+    uint32_t max_repo_tokens;        /* 0 -> auto from pageable budget (~2M tokens) */
+    uint32_t max_session_tokens;     /* 0 -> auto from pageable budget (~512K tokens) */
+    int32_t  min_ngram_len;          /* >= 6 (default 6) */
+    float    min_uniqueness;         /* [0, 1], default 0.75f */
+} ds41_m4b_rest_config_t;
+
+typedef struct ds41_m4b_rest_hit_s {
+    int32_t  matched;                /* 1 iff unambiguous >= min_ngram_len match found */
+    int32_t  source_corpus;          /* ds41_m4b_rest_source_t */
+    int32_t  lcs_len;                /* exact matched suffix length (>= 6) */
+    int32_t  valid_k;                /* continuation length in [1..15] */
+    int32_t  bridge_offset;          /* 0 = direct match, 1..3 = after DSpark edit-bridge */
+    float    uniqueness_score;       /* [0.0, 1.0] continuation uniqueness */
+    int32_t  tokens[DS41_M4B_MAX_RECALL_CHAIN];
+    uint64_t query_elapsed_ns;
+} ds41_m4b_rest_hit_t;
+
+typedef struct ds41_m4b_rest_stats_s {
+    uint64_t pageable_allocated_bytes; /* MUST reside in [256 MiB, 512 MiB] */
+    int64_t  vmlck_delta_bytes;        /* HARD INVARIANT: MUST BE 0 (zero mlock / pinned RAM) */
+    uint64_t repo_tokens_indexed;
+    uint64_t session_tokens_indexed;
+    uint64_t total_queries;
+    uint64_t repo_hits;
+    uint64_t session_hits;
+    uint64_t ambiguous_rejects;
+    uint64_t last_query_ns;
+    double   avg_query_us;
+} ds41_m4b_rest_stats_t;
+
+typedef struct ds41_m4b_rest_engine_s ds41_m4b_rest_engine_t;
+
+ds41_status_t ds41_m4b_rest_create(
+    const ds41_m4b_rest_config_t* cfg,
+    ds41_m4b_rest_engine_t** out_eng
+);
+
+void ds41_m4b_rest_destroy(ds41_m4b_rest_engine_t* eng);
+
+/* Replace/load workspace repository token corpus (use negative token IDs as file boundaries). */
+ds41_status_t ds41_m4b_rest_load_repo_tokens(
+    ds41_m4b_rest_engine_t* eng,
+    const int32_t* tokens,
+    size_t num_tokens
+);
+
+/* Streamingly append cross-turn / retry / self-correction output tokens into Session Output Corpus. */
+ds41_status_t ds41_m4b_rest_append_session_tokens(
+    ds41_m4b_rest_engine_t* eng,
+    const int32_t* tokens,
+    size_t num_tokens,
+    int32_t insert_boundary_sentinel
+);
+
+ds41_status_t ds41_m4b_rest_reset_session(ds41_m4b_rest_engine_t* eng);
+
+/* < 15 us dual-corpus suffix lookup with >= 6-gram uniqueness scoring, ambiguity rejection,
+ * and optional 1..3-token DSpark edit-bridge leaf probing. Thread-safe concurrent read/append. */
+ds41_status_t ds41_m4b_rest_query(
+    ds41_m4b_rest_engine_t* eng,
+    const int32_t* ctx_history,
+    size_t ctx_len,
+    int32_t next_pending,
+    const int32_t* dspark_bridge_tokens, /* optional [0..num_bridge), may be NULL */
+    int32_t num_bridge_tokens,           /* 0..3 */
+    ds41_m4b_rest_hit_t* out_hit
+);
+
+ds41_status_t ds41_m4b_rest_get_stats(
+    const ds41_m4b_rest_engine_t* eng,
+    ds41_m4b_rest_stats_t* out_stats
+);
+
+/* 10.2 T8 10-Bin Isotonic Calibrated ConfidenceHead & Device Full-1M SAM + Session N-gram + SpecInfer */
+typedef struct ds41_m4b_t8_calibration_s {
+    float   top1_lut[10];           /* Monotone PAVA isotonic calibrated top-1 acceptance probabilities */
+    float   non_top1_lut[10];       /* Monotone PAVA isotonic calibrated side-branch probabilities */
+    float   marginal_cost_ms;       /* ~1.95 ms/tok at S=63 (T3 + T4 calibrated) */
+    float   base_m4_step_ms;        /* ~18.62 ms baseline M=4 step time */
+    float   narrow_surv_m5;         /* >= 0.18 marginal survival to expand M=4 -> M=5 without 6-gram */
+    float   narrow_surv_m6;         /* >= 0.15 marginal survival to expand M=5 -> M=6 without 6-gram */
+    float   wide_surv_m10;          /* >= 0.14 marginal survival along >= 6-gram SAM/REST chain */
+    int32_t min_retrieval_ngram;    /* 6 */
+    float   min_uniqueness;         /* 0.75f */
+} ds41_m4b_t8_calibration_t;
+
+void ds41_m4b_init_default_t8_calibration(ds41_m4b_t8_calibration_t* out_cal);
+
+/* Exact byte size of persistent device-side Full-1M SAM + Session Bigram/Trigram + T8 workspace
+ * (guaranteed <= DS41_M4B_SAM_MAX_VRAM_BYTES = 82.0 MiB). */
+uint64_t ds41_m4b_gpu_sam_ws_bytes(void);
+
+typedef struct ds41_m4b_gpu_sam_s ds41_m4b_gpu_sam_t;
+
+/* Initialize device Full-1M SAM + Session N-gram workspace either standalone (d_external_ws == NULL)
+ * or zero-allocation in-place over a caller-owned persistent CoreStorage buffer. */
+ds41_status_t ds41_m4b_gpu_sam_create(
+    void* d_external_ws,
+    uint64_t external_ws_bytes,
+    const ds41_m4b_t8_calibration_t* cal,
+    void* cuda_stream,
+    ds41_m4b_gpu_sam_t** out_sam
+);
+
+/* Initialize a raw device workspace buffer directly for CUDA-Graph persistent tensor bindings. */
+ds41_status_t ds41_m4b_gpu_sam_init_raw_ws(
+    void* d_ws,
+    uint64_t ws_bytes,
+    const ds41_m4b_t8_calibration_t* cal,
+    void* cuda_stream
+);
+
+void ds41_m4b_gpu_sam_destroy(ds41_m4b_gpu_sam_t* sam);
+
+ds41_status_t ds41_m4b_gpu_sam_reset_raw_ws(
+    void* d_ws,
+    uint64_t ws_bytes,
+    int64_t generation,
+    void* cuda_stream
+);
+
+/* Streamingly ingest prefill chunks or committed decode tokens into the <= 82 MiB device Full-1M SAM
+ * (up to 1,048,576 tokens, <= 2,097,156 exact SAM states + deep jump index + Session Bigram/Trigram table). */
+ds41_status_t ds41_m4b_gpu_sam_ingest_raw_ws(
+    void* d_ws,
+    uint64_t ws_bytes,
+    const int32_t* d_tokens_i32,     /* [num_tokens] int32 (or NULL if d_tokens_i64 != NULL) */
+    const int64_t* d_tokens_i64,     /* [num_tokens] int64 (optional) */
+    const int32_t* d_live_count_i32, /* optional [1] device count (NULL uses max_tokens) */
+    int32_t max_tokens,
+    int32_t slot_id,
+    int64_t generation,
+    int32_t persist_across_gen,      /* 1 = multi-turn persistent Full-1M SAM (-1 boundary on new gen) */
+    void* cuda_stream
+);
+
+typedef struct ds41_m4b_gpu_sam_hit_s {
+    int32_t matched;                 /* 1 iff >= min_ngram match found */
+    int32_t lcs_len;                 /* exact matched suffix length across full 1M history */
+    int32_t valid_k;                 /* recalled continuation tokens [1..15] */
+    int32_t bridge_offset;           /* 0 = direct suffix match, 1..3 = DSpark edit-bridge leaf graft */
+    int32_t matched_pos;             /* exact 0..1048575 historical endpos in Full-1M SAM */
+    float   uniqueness_score;        /* [0.0, 1.0] */
+    int32_t tokens[DS41_M4B_MAX_RECALL_CHAIN];
+} ds41_m4b_gpu_sam_hit_t;
+
+/* Device-side < 5 us Full-1M SAM query supporting arbitrary >= 20..128-token deep LCS across all
+ * 1,048,576 tokens AND 1..3-token DSpark edit-bridge leaf grafting. */
+ds41_status_t ds41_m4b_gpu_sam_query_raw_ws(
+    void* d_ws,
+    uint64_t ws_bytes,
+    int32_t slot_id,
+    int64_t generation,
+    int32_t next_pending,
+    const int32_t* d_bridge_tokens,  /* optional [num_bridge] device int32 DSpark draft tokens */
+    int32_t num_bridge,              /* 0..3 */
+    ds41_m4b_gpu_sam_hit_t* d_out_hit,
+    void* cuda_stream
+);
+
+/* Inject Online Session Bigram/Trigram soft log-prior directly into draft logits/bias BEFORE
+ * draft softmax/sampling so at T > 0 the proposal distribution q_i incorporates the exact same
+ * N-gram log-bias (preserving SpecInfer target distribution parity with TVD == 0!). */
+ds41_status_t ds41_m4b_apply_session_ngram_prior_sm120(
+    const void*    d_ws,             /* persistent Full-1M SAM + Session N-gram device workspace */
+    uint64_t       ws_bytes,
+    const int64_t* d_prev_tokens_i64,/* [B] immediate predecessor token (pending or draft_{d-1}) */
+    const int64_t* d_prev2_tokens_i64,/* optional [B] 2-back token for Trigram (NULL uses slot tail) */
+    const int32_t* d_slots_i32,      /* [B] int32 request slot */
+    void*          d_draft_logits,   /* [B, logit_stride] in/out BF16 (is_bf16=1) or FP32 (is_bf16=0) */
+    int32_t        logits_is_bf16,
+    int64_t        logit_stride,
+    float          prior_scale,      /* e.g. 0.45f soft log-prior weight */
+    int32_t        B,
+    int32_t        V,
+    void*          cuda_stream
+);
+
+/* Mailbox-gated CUDA-Graph variant of Session Bigram/Trigram soft log-prior (checks mode_flags bit 2). */
+ds41_status_t ds41_m4b_apply_session_ngram_prior_gated_sm120(
+    const void*    d_ws,
+    uint64_t       ws_bytes,
+    const void*    d_mailbox_u8,
+    uint64_t       mailbox_bytes,
+    const int64_t* d_prev_tokens_i64,
+    const int64_t* d_prev2_tokens_i64,
+    const int32_t* d_slots_i32,
+    void*          d_draft_logits,
+    int32_t        logits_is_bf16,
+    int64_t        logit_stride,
+    float          prior_scale,
+    int32_t        B,
+    int32_t        V,
+    void*          cuda_stream
+);
+
+/* Zero-copy in-graph step-indexed Session Bigram/Trigram soft log-prior (reads pending_token[slot]
+ * and candidates[b, prefix_offset-1..prefix_offset-2] directly inside the kernel with 0 copy ops,
+ * applying onto fresh activation tensor eff_src_bias or eff_src_logits unconditionally in c=1 graphs). */
+ds41_status_t ds41_m4b_apply_session_ngram_prior_step_sm120(
+    const void*    d_ws,
+    uint64_t       ws_bytes,
+    const void*    d_mailbox_u8,
+    uint64_t       mailbox_bytes,
+    const int64_t* d_pending_tokens_i64,
+    int32_t        capacity,
+    const int64_t* d_candidates_i64,
+    int64_t        cand_stride,
+    int32_t        cand_cols,
+    int32_t        prefix_offset,
+    const int32_t* d_slots_i32,
+    void*          d_draft_logits,
+    int32_t        logits_is_bf16,
+    int64_t        logit_stride,
+    float          prior_scale,
+    int32_t        B,
+    int32_t        V,
+    void*          cuda_stream
+);
+
+/* CUDA-Graph-safe parallel Full-1M prefill ingestion + zero-drop Mapped-Host mirror (< 25 us / 64K). */
+ds41_status_t ds41_m4b_gpu_sam_ingest_prefill_graph_sm120(
+    void*          d_ws,
+    uint64_t       ws_bytes,
+    void*          d_mailbox_u8,
+    uint64_t       mailbox_bytes,
+    const int64_t* d_tokens_i64,
+    const int32_t* d_live_counts_i32,
+    const int32_t* d_row_slots_i32,
+    const int64_t* d_row_gens_i64,
+    int32_t        max_tokens,
+    void*          cuda_stream
+);
+
+/* CUDA-Graph-safe decode commit ingestion into Device Full-1M SAM + Session N-gram + Host Seqlock ring. */
+ds41_status_t ds41_m4b_gpu_sam_ingest_decode_graph_sm120(
+    void*          d_ws,
+    uint64_t       ws_bytes,
+    void*          d_mailbox_u8,
+    uint64_t       mailbox_bytes,
+    const int32_t* d_row_slots_i32,
+    const int64_t* d_row_gens_i64,
+    const int64_t* d_candidates_i64,
+    const int64_t* d_emitted_ids_i64,
+    const int32_t* d_emitted_count_i32,
+    int32_t        B,
+    int32_t        W,
+    void*          cuda_stream
+);
+
+/* CUDA-Graph-Safe In-Graph Tri-Source Merger + T8 10-Bin Isotonic Calibrated Dynamic Width Gate:
+ * - Merges (1) Device <= 82 MiB Full-1M SAM (direct + 1..3-tok DSpark edit-bridge grafting),
+ *          (2) Host Seqlock REST Dual-Corpus / Host Full-1M SAM hint, and
+ *          (3) Session Bigram/Trigram-enhanced 3L DSpark proposals;
+ * - Calibrates raw ConfidenceHead probabilities through the T8 10-bin isotonic LUT;
+ * - Enforces Ruling #4 dynamic width gating: locks M* in [4..6] when no >= 6-gram high-uniqueness
+ *   retrieval chain hits (0 prose regression!), and dynamically expands M* to [8..10] on >= 6-gram
+ *   high-uniqueness Full-1M SAM or REST hits;
+ * - Preserves smooth q_i on consensus prefix and stamps exact one-hot q_i = 1.0 from first divergence
+ *   onward so SpecInfer verification is 100% mathematically lossless at T=0 and T>0! */
+ds41_status_t ds41_m4b_tridraft_propose_and_gate_sm120(
+    void*          d_ws,                /* persistent Full-1M SAM + N-gram + T8 workspace */
+    uint64_t       ws_bytes,
+    void*          d_mailbox_u8,        /* optional Mapped-Host Seqlock mailbox (may be NULL) */
+    uint64_t       mailbox_bytes,
+    const int32_t* d_row_slots_i32,     /* [B] */
+    const int64_t* d_row_gens_i64,      /* [B] */
+    const uint8_t* d_submitted_u8,      /* [B] bool */
+    const int32_t* d_prefix_limits_i32, /* [B] host physical ceiling */
+    int64_t*       d_candidates_i64,    /* [B, D + 1] in/out ([0]=pending, [1..D]=drafts) */
+    int64_t*       d_drafts_i64,        /* [B, D] in/out */
+    uint8_t*       d_valid_u8,          /* [B, D] in/out bool */
+    float*         d_probabilities_f32, /* [B, D, V] in/out proposal distributions q_i */
+    const float*   d_raw_conf_f32,      /* [B, D] raw ConfidenceHead output */
+    float*         d_cal_conf_out_f32,  /* [B, D] calibrated F_{i-1}-measurable confidence out */
+    int32_t*       d_selected_m_out_i32,/* [B] selected dynamic verification width M* in [1..D+1] */
+    const void*    d_frame_ptr,         /* optional [1] int32/int64 frame index */
+    int32_t        frame_is_i64,
+    float*         d_conf_frame_out_f32,/* optional [num_frames, cap, out_d] host forecast publish */
+    int32_t        num_frames,
+    int32_t        cap,
+    int32_t        out_d,
+    int32_t        B,
+    int32_t        D,
+    int32_t        V,
+    void*          cuda_stream
+);
+
+/* General Multi-Branch Tree & Chain Exact SpecInfer Residual Rejection Sampling Kernel (SM120a):
+ * Verifies a candidate tree of M nodes (node 0 = root / pending token; nodes 1..M-1 = speculative
+ * candidates with parent_idx[i] in [0..i-1], token_id[i], and proposal distribution q[i, 0..V)).
+ * - At greedy_t0 != 0 (T = 0): exact greedy argmax walk along tree children -> 100% bit-exact to M=1!
+ * - At greedy_t0 == 0 (T > 0): exact multi-round SpecInfer sequential residual rejection sampling
+ *   p^{(j)}(v) = normalize(max(0, p^{(j-1)}(v) - q^{(j)}(v))) using Philox-4x32-10 PRNG -> TVD == 0! */
+ds41_status_t ds41_m4b_tree_specinfer_verify_sm120(
+    const float*    d_target_probs_f32, /* [M, V] target distributions p(. | node u) */
+    const float*    d_draft_probs_f32,  /* [M, V] proposal distributions q_u(.) for node u in 1..M-1 */
+    const int32_t*  d_parent_idx_i32,   /* [M] parent node index (-1 for root 0, 0..i-1 for i>=1) */
+    const int32_t*  d_cand_tokens_i32,  /* [M] candidate token at node ([0]=root pending token) */
+    const uint8_t*  d_node_valid_u8,    /* [M] 1 if node active in current M* tree, 0 if pruned */
+    int32_t         M,                  /* total tree capacity (e.g. 4..10, up to 16) */
+    int32_t         V,                  /* vocabulary size (e.g. 129280 or compact test vocab) */
+    int32_t         greedy_t0,          /* 1 = T=0 greedy bit-exact, 0 = T>0 SpecInfer residual sampling */
+    uint64_t        rng_seed,
+    uint64_t        rng_offset,
+    int32_t*        d_accepted_tokens,  /* [M + 1] out: [root_tok, acc_1, ..., bonus_tok] */
+    int32_t*        d_accepted_nodes,   /* [M] out: accepted tree node indices [0, n_1, n_2, ...] */
+    int32_t*        d_num_emitted,      /* [1] out: total emitted tokens (>= 2 when M>=1, or 1+accepted+bonus) */
+    int32_t*        d_num_accepted_drafts, /* [1] out: accepted speculative edges in [0..M-1] */
+    void*           d_ws,               /* optional [2 * V] float32 residual scratch (allocated if NULL) */
+    uint64_t        ws_bytes,
+    void*           cuda_stream
+);
+
+/* Parallel SM120a Monte-Carlo Empirical TVD Verifier for Multi-Branch SpecInfer Sampling:
+ * Runs `num_trials` independent Philox-4x32-10 multi-branch SpecInfer sequential residual rejection
+ * sampling trials (p^{(j)}(v) = normalize(max(0, p^{(j-1)}(v) - q^{(j)}(v)))) across smooth
+ * Session-N-gram DSpark proposals and deterministic SAM/REST one-hot branches, accumulating the
+ * empirical emitted token histogram into d_out_hist_u64[0..V) and accepted branch count into
+ * d_out_accepted_u64[1]. */
+ds41_status_t ds41_m4b_tree_specinfer_mc_hist_sm120(
+    const float*    d_root_target_probs_f32, /* [V] target distribution p(. | root) */
+    const float*    d_child_draft_probs_f32, /* [num_children, V] proposal q_c(.) per child branch */
+    const int32_t*  d_child_tokens_i32,      /* [num_children] proposed token ID per child branch */
+    int32_t         num_children,            /* 1..4 sibling branches */
+    int32_t         V,                       /* active vocabulary support size (<= 32 fast SMEM path) */
+    uint64_t        rng_seed,
+    uint64_t        num_trials,
+    uint64_t*       d_out_hist_u64,          /* [V] out empirical emitted token counts */
+    uint64_t*       d_out_accepted_u64,      /* [1] out total accepted speculative branch count */
+    void*           cuda_stream
+);
+
+/* Tree-Fork Speculative KV / SWA / c=2 Compressor Commit & Zero-Dirty-Write Rollback Kernel:
+ * Given M speculative tree nodes transiently written at sequence offsets [base_seq_len .. base_seq_len + M)
+ * and the verified accepted node path `d_accepted_nodes[0 .. accepted_tree_nodes)` (1 <= K <= M):
+ * - Compacts ONLY the accepted path's 890 B/tok paged FP4 KV entries into canonical positions
+ *   [base_seq_len .. base_seq_len + K), and scrubs/zeros all rejected speculative slots [base_seq_len + K .. base_seq_len + M);
+ * - Restores/updates the 43-layer 128-slot SWA ring buffers (528 B/slot) from pre-step backup + accepted path
+ *   so wrapped SWA slots touched by rejected tree branches leave ZERO dirty bytes;
+ * - Advances the 3 c=2 Compressor layers (L2, L8, L14) strictly along the K accepted tokens from the
+ *   pre-step half-group residual state (exact odd/even parity, 0 rejected-branch contamination!). */
+ds41_status_t ds41_m4b_tree_kv_rollback_commit_sm120(
+    uint8_t*        d_paged_kv_u8,          /* [max_seq_tokens, DS41_KV_BYTES_PER_TOK] */
+    const uint8_t*  d_spec_tree_kv_u8,      /* [M, DS41_KV_BYTES_PER_TOK] transient per-node KV */
+    uint8_t*        d_swa_rings_u8,         /* [DS41_KV_SWA_TOTAL_LAYERS, DS41_SWA_WINDOW, DS41_SWA_V41_BYTES] */
+    const uint8_t*  d_swa_pre_backup_u8,    /* [M, DS41_KV_SWA_TOTAL_LAYERS, DS41_SWA_V41_BYTES] backup of overwritten ring slots */
+    const uint8_t*  d_spec_tree_swa_u8,     /* [M, DS41_KV_SWA_TOTAL_LAYERS, DS41_SWA_V41_BYTES] transient per-node SWA */
+    ds41_compressor_half_state_t* d_comp_state, /* [DS41_KV_COMPRESSOR_LAYERS] in/out live c=2 state */
+    const float*    d_spec_comp_kv_f32,     /* [M, DS41_KV_COMPRESSOR_LAYERS, DS41_KV_COMPRESSOR_DIM] */
+    const float*    d_spec_comp_gate_f32,   /* [M, DS41_KV_COMPRESSOR_LAYERS, DS41_KV_COMPRESSOR_DIM] */
+    float*          d_comp_emitted_kv_f32,  /* [max_seq_tokens / 2 + 2, DS41_KV_COMPRESSOR_LAYERS, DS41_KV_COMPRESSOR_DIM] */
+    const int32_t*  d_accepted_nodes_i32,   /* [M] accepted node indices (node 0, n_1, ..., n_{K-1}) */
+    const int32_t*  d_accepted_count_i32,   /* [1] K = 1 + num_accepted_drafts in [1..M] */
+    int32_t         base_seq_len,           /* sequence length BEFORE this verify step */
+    int32_t         max_seq_tokens,
+    int32_t         M,
+    void*           cuda_stream
+);
+
+/* Capture pre-step SWA ring slots that transient tree verification at [base_seq_len .. base_seq_len + M)
+ * might touch, enabling O(M) exact rollback on branch rejection. */
+ds41_status_t ds41_m4b_tree_swa_snapshot_slots_sm120(
+    const uint8_t*  d_swa_rings_u8,
+    uint8_t*        d_swa_pre_backup_u8,
+    int32_t         base_seq_len,
+    int32_t         M,
+    void*           cuda_stream
+);
+
 #ifdef __cplusplus
 }
 #endif

@@ -95,9 +95,9 @@ template <int N_WAIT> __device__ __forceinline__ void cp_async_wait() { asm vola
 
 template <int S> struct K3StageTag { static constexpr int value = S; };
 
-// Kernel 3A-1: Race-Free 4-Stage `cp.async.cg` Weight-Only SMEM (`32 KiB` -> 3 CTAs/SM 1-wave!) + L1 `__ldg(x)` shared_w13
+// Kernel 3A-1: Race-Free 2-Stage `cp.async.cg` Weight-Only SMEM (`16 KiB` -> leaves 67-83 KiB free SMEM across all 110 SMs for main-stream co-residency!)
 template <int SF_ROW_BLK>
-__global__ void __launch_bounds__(128, 3) k3_shared_w13_tc_swiglu_bf16_kernel(
+__global__ void __launch_bounds__(128, 4) k3_shared_w13_tc_swiglu_bf16_kernel(
     const uint8_t* __restrict__ x_fp8,
     const uint8_t* __restrict__ x_sf,
     const uint8_t* __restrict__ w13_fp8,
@@ -111,7 +111,9 @@ __global__ void __launch_bounds__(128, 3) k3_shared_w13_tc_swiglu_bf16_kernel(
     constexpr int N_BLK = K >> 5;            // 160
     constexpr int N_TILES = K >> 8;          // 20
 
-    const int row_base = blockIdx.x << 4;
+    const int row_base = static_cast<int>(blockIdx.x) << 4;
+    if (row_base >= I) return;
+
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -136,11 +138,11 @@ __global__ void __launch_bounds__(128, 3) k3_shared_w13_tc_swiglu_bf16_kernel(
     uint64_t evict_pol = 0ULL;
     asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(evict_pol));
 
-    // 4-stage weight-only SMEM (32 KiB total -> 3 * 32 KiB = 96 KiB <= 99 KiB -> 3 CTAs/SM = 330 concurrent CTAs >= 144!)
+    // 2-stage weight-only SMEM (16 KiB total -> 144 CTAs occupy 16-32 KiB/SM, leaving 67-83 KiB free SMEM!)
     __shared__ union {
         struct {
-            uint4 sm_w1[4][16][16]; // 16 KiB
-            uint4 sm_w3[4][16][16]; // 16 KiB
+            uint4 sm_w1[2][16][16]; // 8 KiB
+            uint4 sm_w3[2][16][16]; // 8 KiB
         } pipe;
         struct {
             float sm_g[4][16][8];
@@ -151,10 +153,11 @@ __global__ void __launch_bounds__(128, 3) k3_shared_w13_tc_swiglu_bf16_kernel(
     auto issue_tile = [&](auto st_tag, int tile) {
         constexpr int S = decltype(st_tag)::value;
         const int v_off = (tile << 4) + ld_c16;
-        cp_async_cg_16_hint(&sh.pipe.sm_w1[S][ld_r + 0][ld_c16], w1_r0 + v_off, evict_pol);
-        cp_async_cg_16_hint(&sh.pipe.sm_w1[S][ld_r + 8][ld_c16], w1_r8 + v_off, evict_pol);
-        cp_async_cg_16_hint(&sh.pipe.sm_w3[S][ld_r + 0][ld_c16], w3_r0 + v_off, evict_pol);
-        cp_async_cg_16_hint(&sh.pipe.sm_w3[S][ld_r + 8][ld_c16], w3_r8 + v_off, evict_pol);
+        const int sw_c = ld_c16 ^ (ld_r & 7);
+        cp_async_cg_16_hint(&sh.pipe.sm_w1[S][ld_r + 0][sw_c], w1_r0 + v_off, evict_pol);
+        cp_async_cg_16_hint(&sh.pipe.sm_w1[S][ld_r + 8][sw_c], w1_r8 + v_off, evict_pol);
+        cp_async_cg_16_hint(&sh.pipe.sm_w3[S][ld_r + 0][sw_c], w3_r0 + v_off, evict_pol);
+        cp_async_cg_16_hint(&sh.pipe.sm_w3[S][ld_r + 8][sw_c], w3_r8 + v_off, evict_pol);
         cp_async_commit();
     };
 
@@ -162,14 +165,16 @@ __global__ void __launch_bounds__(128, 3) k3_shared_w13_tc_swiglu_bf16_kernel(
     float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
     const int o0 = ((warp << 1) << 3) + tid4;
     const int o1 = o0 + 8;
+    const int c0_sw = ((((warp << 2) + 0) ^ gid) << 2) | tid4;
+    const int c1_sw = ((((warp << 2) + 1) ^ gid) << 2) | tid4;
+    const int c2_sw = ((((warp << 2) + 2) ^ gid) << 2) | tid4;
+    const int c3_sw = ((((warp << 2) + 3) ^ gid) << 2) | tid4;
 
-    auto run_stage = [&](auto cur_tag, auto nxt3_tag, int tile) {
+    auto run_stage = [&](auto cur_tag, auto nxt1_tag, int tile) {
         constexpr int CUR = decltype(cur_tag)::value;
-        if (tile + 2 < N_TILES)      cp_async_wait<2>();
-        else if (tile + 1 < N_TILES) cp_async_wait<1>();
-        else                         cp_async_wait<0>();
+        cp_async_wait<0>();
         __syncthreads();
-        if (tile + 3 < N_TILES) issue_tile(nxt3_tag, tile + 3);
+        if (tile + 1 < N_TILES) issue_tile(nxt1_tag, tile + 1);
 
         const uint32_t* sw1_r0 = reinterpret_cast<const uint32_t*>(&sh.pipe.sm_w1[CUR][gid + 0][0]);
         const uint32_t* sw1_r8 = reinterpret_cast<const uint32_t*>(&sh.pipe.sm_w1[CUR][gid + 8][0]);
@@ -189,23 +194,20 @@ __global__ void __launch_bounds__(128, 3) k3_shared_w13_tc_swiglu_bf16_kernel(
             xb2 = __ldg(&gx[o1]);
             xb3 = __ldg(&gx[o1 + 4]);
         }
-        mma_mxf8_m16n8k32(g0, g1, g2, g3, sw1_r0[o0], sw1_r8[o0], sw1_r0[o0 + 4], sw1_r8[o0 + 4], xb0, xb1, sf1 & 0xFFu, sfb2 & 0xFFu);
-        mma_mxf8_m16n8k32(u0, u1, u2, u3, sw3_r0[o0], sw3_r8[o0], sw3_r0[o0 + 4], sw3_r8[o0 + 4], xb0, xb1, sf3 & 0xFFu, sfb2 & 0xFFu);
+        mma_mxf8_m16n8k32(g0, g1, g2, g3, sw1_r0[c0_sw], sw1_r8[c0_sw], sw1_r0[c1_sw], sw1_r8[c1_sw], xb0, xb1, sf1 & 0xFFu, sfb2 & 0xFFu);
+        mma_mxf8_m16n8k32(u0, u1, u2, u3, sw3_r0[c0_sw], sw3_r8[c0_sw], sw3_r0[c1_sw], sw3_r8[c1_sw], xb0, xb1, sf3 & 0xFFu, sfb2 & 0xFFu);
 
-        mma_mxf8_m16n8k32(g0, g1, g2, g3, sw1_r0[o1], sw1_r8[o1], sw1_r0[o1 + 4], sw1_r8[o1 + 4], xb2, xb3, sf1 >> 8, sfb2 >> 8);
-        mma_mxf8_m16n8k32(u0, u1, u2, u3, sw3_r0[o1], sw3_r8[o1], sw3_r0[o1 + 4], sw3_r8[o1 + 4], xb2, xb3, sf3 >> 8, sfb2 >> 8);
+        mma_mxf8_m16n8k32(g0, g1, g2, g3, sw1_r0[c2_sw], sw1_r8[c2_sw], sw1_r0[c3_sw], sw1_r8[c3_sw], xb2, xb3, sf1 >> 8, sfb2 >> 8);
+        mma_mxf8_m16n8k32(u0, u1, u2, u3, sw3_r0[c2_sw], sw3_r8[c2_sw], sw3_r0[c3_sw], sw3_r8[c3_sw], xb2, xb3, sf3 >> 8, sfb2 >> 8);
     };
 
     issue_tile(K3StageTag<0>{}, 0);
-    issue_tile(K3StageTag<1>{}, 1);
-    issue_tile(K3StageTag<2>{}, 2);
 
-    // N_TILES = 20 = 5 * 4 exact!
-    for (int tile = 0; tile < N_TILES; tile += 4) {
-        run_stage(K3StageTag<0>{}, K3StageTag<3>{}, tile + 0);
+    // N_TILES = 20 = 10 * 2 exact!
+    #pragma unroll
+    for (int tile = 0; tile < N_TILES; tile += 2) {
+        run_stage(K3StageTag<0>{}, K3StageTag<1>{}, tile + 0);
         run_stage(K3StageTag<1>{}, K3StageTag<0>{}, tile + 1);
-        run_stage(K3StageTag<2>{}, K3StageTag<1>{}, tile + 2);
-        run_stage(K3StageTag<3>{}, K3StageTag<2>{}, tile + 3);
     }
 
     __syncthreads();
@@ -330,14 +332,19 @@ __global__ void __launch_bounds__(128, 4) k3_shared_w2_tc_kernel(
     auto issue_tile = [&](auto st_tag, int tile) {
         constexpr int S = decltype(st_tag)::value;
         const int v_off = (tile << 4) + ld_c16;
-        cp_async_cg_16_hint(&sh.pipe.sm_w[S][ld_r + 0][ld_c16], w0_v4 + v_off, evict_pol);
-        cp_async_cg_16_hint(&sh.pipe.sm_w[S][ld_r + 8][ld_c16], w8_v4 + v_off, evict_pol);
+        const int sw_c = ld_c16 ^ (ld_r & 7);
+        cp_async_cg_16_hint(&sh.pipe.sm_w[S][ld_r + 0][sw_c], w0_v4 + v_off, evict_pol);
+        cp_async_cg_16_hint(&sh.pipe.sm_w[S][ld_r + 8][sw_c], w8_v4 + v_off, evict_pol);
         cp_async_commit();
     };
 
     float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
     const int o0 = ((warp << 1) << 3) + tid4;
     const int o1 = o0 + 8;
+    const int c0_sw = ((((warp << 2) + 0) ^ gid) << 2) | tid4;
+    const int c1_sw = ((((warp << 2) + 1) ^ gid) << 2) | tid4;
+    const int c2_sw = ((((warp << 2) + 2) ^ gid) << 2) | tid4;
+    const int c3_sw = ((((warp << 2) + 3) ^ gid) << 2) | tid4;
 
     auto run_stage = [&](auto cur_tag, auto nxt3_tag, int tile) {
         constexpr int CUR = decltype(cur_tag)::value;
@@ -362,8 +369,8 @@ __global__ void __launch_bounds__(128, 4) k3_shared_w2_tc_kernel(
             xb2 = __ldg(&gx[o1]);
             xb3 = __ldg(&gx[o1 + 4]);
         }
-        mma_mxf8_m16n8k32(c0, c1, c2, c3, sw_r0[o0], sw_r8[o0], sw_r0[o0 + 4], sw_r8[o0 + 4], xb0, xb1, sfa2 & 0xFFu, sfb2 & 0xFFu);
-        mma_mxf8_m16n8k32(c0, c1, c2, c3, sw_r0[o1], sw_r8[o1], sw_r0[o1 + 4], sw_r8[o1 + 4], xb2, xb3, sfa2 >> 8,    sfb2 >> 8);
+        mma_mxf8_m16n8k32(c0, c1, c2, c3, sw_r0[c0_sw], sw_r8[c0_sw], sw_r0[c1_sw], sw_r8[c1_sw], xb0, xb1, sfa2 & 0xFFu, sfb2 & 0xFFu);
+        mma_mxf8_m16n8k32(c0, c1, c2, c3, sw_r0[c2_sw], sw_r8[c2_sw], sw_r0[c3_sw], sw_r8[c3_sw], xb2, xb3, sfa2 >> 8,    sfb2 >> 8);
     };
 
     issue_tile(K3StageTag<0>{}, 0);
@@ -429,12 +436,17 @@ __global__ void __launch_bounds__(128, 4) k3_router_gemv_kernel(
     #pragma unroll
     for (int m = 0; m < M_VAL; ++m) acc[m] = 0.0f;
 
+    uint4 w_buf[5];
     #pragma unroll
-    for (int i = tid; i < N_VEC8; i += 128) {
-        uint4 w4;
-        asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
-                     : "=r"(w4.x), "=r"(w4.y), "=r"(w4.z), "=r"(w4.w)
-                     : "l"(wv + i), "l"(ef_pol));
+    for (int k = 0; k < 5; ++k) {
+        asm("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+            : "=r"(w_buf[k].x), "=r"(w_buf[k].y), "=r"(w_buf[k].z), "=r"(w_buf[k].w)
+            : "l"(wv + tid + (k << 7)), "l"(ef_pol));
+    }
+    #pragma unroll
+    for (int k = 0; k < 5; ++k) {
+        const int i = tid + (k << 7);
+        const uint4 w4 = w_buf[k];
         const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&w4);
         float2 wf0 = __bfloat1622float2(wb[0]);
         float2 wf1 = __bfloat1622float2(wb[1]);
@@ -645,12 +657,17 @@ __global__ void __launch_bounds__(128, 4) k3_router_fused_top6_kernel(
     #pragma unroll
     for (int m = 0; m < M_VAL; ++m) acc[m] = 0.0f;
 
+    uint4 w_buf[5];
     #pragma unroll
-    for (int i = tid; i < N_VEC8; i += 128) {
-        uint4 w4;
-        asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
-                     : "=r"(w4.x), "=r"(w4.y), "=r"(w4.z), "=r"(w4.w)
-                     : "l"(wv + i), "l"(ef_pol));
+    for (int k = 0; k < 5; ++k) {
+        asm("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+            : "=r"(w_buf[k].x), "=r"(w_buf[k].y), "=r"(w_buf[k].z), "=r"(w_buf[k].w)
+            : "l"(wv + tid + (k << 7)), "l"(ef_pol));
+    }
+    #pragma unroll
+    for (int k = 0; k < 5; ++k) {
+        const int i = tid + (k << 7);
+        const uint4 w4 = w_buf[k];
         const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&w4);
         float2 wf0 = __bfloat1622float2(wb[0]);
         float2 wf1 = __bfloat1622float2(wb[1]);
@@ -795,12 +812,17 @@ __global__ void __launch_bounds__(128, 4) k3_router_e128_gemv_kernel(
     #pragma unroll
     for (int m = 0; m < M_VAL; ++m) acc[m] = 0.0f;
 
-    #pragma unroll 1
-    for (int i = tid; i < N_VEC8; i += 128) {
-        uint4 w4;
-        asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
-                     : "=r"(w4.x), "=r"(w4.y), "=r"(w4.z), "=r"(w4.w)
-                     : "l"(wv + i), "l"(ef_pol));
+    uint4 w_buf[5];
+    #pragma unroll
+    for (int k = 0; k < 5; ++k) {
+        asm("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+            : "=r"(w_buf[k].x), "=r"(w_buf[k].y), "=r"(w_buf[k].z), "=r"(w_buf[k].w)
+            : "l"(wv + tid + (k << 7)), "l"(ef_pol));
+    }
+    #pragma unroll
+    for (int k = 0; k < 5; ++k) {
+        const int i = tid + (k << 7);
+        const uint4 w4 = w_buf[k];
         const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&w4);
         float2 wf0 = __bfloat1622float2(wb[0]);
         float2 wf1 = __bfloat1622float2(wb[1]);
@@ -952,7 +974,7 @@ __global__ void __launch_bounds__(128, 4) k3_router_fused_top3_e128_kernel(
         #pragma unroll
         for (int m = 0; m < M_VAL; ++m) acc[m] = 0.0f;
 
-        #pragma unroll 1
+        #pragma unroll
         for (int i = tid; i < N_VEC8; i += 128) {
             uint4 w4;
             asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
@@ -1511,6 +1533,32 @@ __global__ void k3_combine_l2_prefetch_kernel(
         __shared__ int s_mask_valid;
         __shared__ uint64_t s_tok_mask[4];
 
+        // Pre-load GPU-resident routed hot output (`d_out_bf16`) and shared expert output (`d_shared_out_bf16`)
+        // into registers WHILE `tid == 0` waits on PCIe `mb_done_seq`, hiding 100% of VRAM read latency!
+        const bool fast_1tok = (T == n_comb) && (H == 5120) && (d_shared_out_bf16 != nullptr);
+        uint4 pre_a0, pre_a1, pre_a2;
+        uint4 pre_s0, pre_s1, pre_s2;
+        uint4* fast_dst4 = nullptr;
+        const uint4* fast_cpu4 = nullptr;
+        if (fast_1tok) {
+            const size_t row_off = static_cast<size_t>(blockIdx.x) * 5120ULL;
+            fast_dst4 = reinterpret_cast<uint4*>(d_out_bf16 + row_off);
+            fast_cpu4 = reinterpret_cast<const uint4*>(mb_cpu_out_bf16 + row_off);
+            const uint4* fast_sh4 = reinterpret_cast<const uint4*>(d_shared_out_bf16 + row_off);
+            pre_a0 = fast_dst4[tid];
+            pre_s0 = fast_sh4[tid];
+            pre_a1 = fast_dst4[tid + 256];
+            pre_s1 = fast_sh4[tid + 256];
+            if (tid < 128) {
+                pre_a2 = fast_dst4[tid + 512];
+                pre_s2 = fast_sh4[tid + 512];
+            }
+        }
+
+        uint64_t defer_wait_ns = 0ULL;
+        bool defer_cpu_early = false;
+        bool do_defer_telem = false;
+
         if (tid == 0) {
             const uint64_t expected = d_seq_state[1];
             if (blockIdx.x == 0) {
@@ -1532,38 +1580,39 @@ __global__ void k3_combine_l2_prefetch_kernel(
                             }
                         }
                     }
-                    // Publish ok status BEFORE GPU-L2 release signal so Blocks 1..n_comb-1 wake immediately!
-                    d_seq_state[59] = (ok == 1) ? 1ULL : 0ULL;
-                    k3_st_rel_gpu_u64(&d_seq_state[2], expected);
                     if (ok == 1) {
-                        const uint64_t wait_ns = cpu_early ? 0ULL : (k3_read_globaltimer_ns() - t_start);
-                        const uint64_t tot_wait = d_seq_state[56] + wait_ns;
-                        const uint64_t tot_calls = d_seq_state[57] + 1ULL;
-                        d_seq_state[56] = tot_wait;
-                        d_seq_state[57] = tot_calls;
-                        *mb_gpu_wait_ns = tot_wait;
-                        *mb_combine_calls = static_cast<uint32_t>(tot_calls);
-                        if (cpu_early) {
-                            const uint64_t tot_early = d_seq_state[58] + 1ULL;
-                            d_seq_state[58] = tot_early;
-                            *mb_cpu_early_calls = static_cast<uint32_t>(tot_early);
-                        }
+                        defer_wait_ns = cpu_early ? 0ULL : (k3_read_globaltimer_ns() - t_start);
+                        defer_cpu_early = cpu_early;
+                        do_defer_telem = true;
+                        int mv = 0;
                         if (d_seq_state[55] == expected) {
-                            s_mask_valid = 1;
+                            mv = 1;
                             #pragma unroll
                             for (int w = 0; w < 4; ++w) s_tok_mask[w] = d_seq_state[4 + w];
                         } else {
-                            s_mask_valid = ((*mb_door_flags & 2u) != 0u) ? 1 : 0;
-                            if (s_mask_valid) {
+                            mv = ((*mb_door_flags & 2u) != 0u) ? 1 : 0;
+                            if (mv) {
                                 #pragma unroll
-                                for (int w = 0; w < 4; ++w) s_tok_mask[w] = mb_active_tok_mask[w];
+                                for (int w = 0; w < 4; ++w) {
+                                    const uint64_t mw = mb_active_tok_mask[w];
+                                    s_tok_mask[w] = mw;
+                                    d_seq_state[4 + w] = mw;
+                                }
                             }
                         }
+                        s_mask_valid = mv;
+                        d_seq_state[54] = static_cast<uint64_t>(mv);
+                    } else {
+                        s_mask_valid = 0;
+                        d_seq_state[54] = 0ULL;
                     }
+                    // Publish ok + mask metadata in GPU L2 BEFORE release signal so Blocks 1..n_comb-1 do ZERO PCIe reads!
+                    d_seq_state[59] = (ok == 1) ? 1ULL : 0ULL;
+                    k3_st_rel_gpu_u64(&d_seq_state[2], expected);
                     s_ok = ok;
                 }
             } else {
-                // Blocks 1..n_comb-1: wait strictly in GPU L2 (ZERO PCIe polling!) then combine token t=blockIdx.x in parallel!
+                // Blocks 1..n_comb-1: wait strictly in GPU L2 (ZERO PCIe polling and ZERO PCIe flag/mask reads!)
                 if (expected == 0ULL) {
                     s_ok = 0;
                     s_mask_valid = 0;
@@ -1572,16 +1621,11 @@ __global__ void k3_combine_l2_prefetch_kernel(
                     const int ok = (d_seq_state[59] == 1ULL) ? 1 : 0;
                     s_ok = ok;
                     if (ok == 1) {
-                        if (d_seq_state[55] == expected) {
-                            s_mask_valid = 1;
+                        const int mv = static_cast<int>(d_seq_state[54]);
+                        s_mask_valid = mv;
+                        if (mv) {
                             #pragma unroll
                             for (int w = 0; w < 4; ++w) s_tok_mask[w] = d_seq_state[4 + w];
-                        } else {
-                            s_mask_valid = ((*mb_door_flags & 2u) != 0u) ? 1 : 0;
-                            if (s_mask_valid) {
-                                #pragma unroll
-                                for (int w = 0; w < 4; ++w) s_tok_mask[w] = mb_active_tok_mask[w];
-                            }
                         }
                     } else {
                         s_mask_valid = 0;
@@ -1594,7 +1638,55 @@ __global__ void k3_combine_l2_prefetch_kernel(
         const int row_vec16 = H >> 3;
         const int ok_cpu = s_ok;
         const int mask_valid = s_mask_valid;
-        if (ok_cpu == 1 && d_shared_out_bf16 != nullptr) {
+        if (fast_1tok && ok_cpu == 1) {
+            const int t = blockIdx.x;
+            const bool tok_cpu = (!mask_valid) || ((s_tok_mask[t >> 6] & (1ULL << (t & 63))) != 0ULL);
+            if (tok_cpu) {
+                const uint4 b0 = fast_cpu4[tid];
+                const uint4 b1 = fast_cpu4[tid + 256];
+                uint4 b2;
+                if (tid < 128) b2 = fast_cpu4[tid + 512];
+                pre_a0.x = k3_bf162_add_rn(k3_bf162_add_rn(pre_a0.x, b0.x), pre_s0.x);
+                pre_a0.y = k3_bf162_add_rn(k3_bf162_add_rn(pre_a0.y, b0.y), pre_s0.y);
+                pre_a0.z = k3_bf162_add_rn(k3_bf162_add_rn(pre_a0.z, b0.z), pre_s0.z);
+                pre_a0.w = k3_bf162_add_rn(k3_bf162_add_rn(pre_a0.w, b0.w), pre_s0.w);
+                fast_dst4[tid] = pre_a0;
+
+                pre_a1.x = k3_bf162_add_rn(k3_bf162_add_rn(pre_a1.x, b1.x), pre_s1.x);
+                pre_a1.y = k3_bf162_add_rn(k3_bf162_add_rn(pre_a1.y, b1.y), pre_s1.y);
+                pre_a1.z = k3_bf162_add_rn(k3_bf162_add_rn(pre_a1.z, b1.z), pre_s1.z);
+                pre_a1.w = k3_bf162_add_rn(k3_bf162_add_rn(pre_a1.w, b1.w), pre_s1.w);
+                fast_dst4[tid + 256] = pre_a1;
+
+                if (tid < 128) {
+                    pre_a2.x = k3_bf162_add_rn(k3_bf162_add_rn(pre_a2.x, b2.x), pre_s2.x);
+                    pre_a2.y = k3_bf162_add_rn(k3_bf162_add_rn(pre_a2.y, b2.y), pre_s2.y);
+                    pre_a2.z = k3_bf162_add_rn(k3_bf162_add_rn(pre_a2.z, b2.z), pre_s2.z);
+                    pre_a2.w = k3_bf162_add_rn(k3_bf162_add_rn(pre_a2.w, b2.w), pre_s2.w);
+                    fast_dst4[tid + 512] = pre_a2;
+                }
+            } else {
+                pre_a0.x = k3_bf162_add_rn(pre_a0.x, pre_s0.x);
+                pre_a0.y = k3_bf162_add_rn(pre_a0.y, pre_s0.y);
+                pre_a0.z = k3_bf162_add_rn(pre_a0.z, pre_s0.z);
+                pre_a0.w = k3_bf162_add_rn(pre_a0.w, pre_s0.w);
+                fast_dst4[tid] = pre_a0;
+
+                pre_a1.x = k3_bf162_add_rn(pre_a1.x, pre_s1.x);
+                pre_a1.y = k3_bf162_add_rn(pre_a1.y, pre_s1.y);
+                pre_a1.z = k3_bf162_add_rn(pre_a1.z, pre_s1.z);
+                pre_a1.w = k3_bf162_add_rn(pre_a1.w, pre_s1.w);
+                fast_dst4[tid + 256] = pre_a1;
+
+                if (tid < 128) {
+                    pre_a2.x = k3_bf162_add_rn(pre_a2.x, pre_s2.x);
+                    pre_a2.y = k3_bf162_add_rn(pre_a2.y, pre_s2.y);
+                    pre_a2.z = k3_bf162_add_rn(pre_a2.z, pre_s2.z);
+                    pre_a2.w = k3_bf162_add_rn(pre_a2.w, pre_s2.w);
+                    fast_dst4[tid + 512] = pre_a2;
+                }
+            }
+        } else if (ok_cpu == 1 && d_shared_out_bf16 != nullptr) {
             for (int t = blockIdx.x; t < T; t += n_comb) {
                 const bool tok_cpu = (!mask_valid) || ((s_tok_mask[t >> 6] & (1ULL << (t & 63))) != 0ULL);
                 uint4* dst4 = reinterpret_cast<uint4*>(d_out_bf16 + static_cast<size_t>(t) * H);
@@ -1648,6 +1740,20 @@ __global__ void k3_combine_l2_prefetch_kernel(
                 }
             }
         }
+
+        if (do_defer_telem) {
+            const uint64_t tot_wait = d_seq_state[56] + defer_wait_ns;
+            const uint64_t tot_calls = d_seq_state[57] + 1ULL;
+            d_seq_state[56] = tot_wait;
+            d_seq_state[57] = tot_calls;
+            asm volatile("st.volatile.global.u64 [%0], %1;" :: "l"(mb_gpu_wait_ns), "l"(tot_wait) : "memory");
+            asm volatile("st.volatile.global.u32 [%0], %1;" :: "l"(mb_combine_calls), "r"(static_cast<uint32_t>(tot_calls)) : "memory");
+            if (defer_cpu_early) {
+                const uint64_t tot_early = d_seq_state[58] + 1ULL;
+                d_seq_state[58] = tot_early;
+                asm volatile("st.volatile.global.u32 [%0], %1;" :: "l"(mb_cpu_early_calls), "r"(static_cast<uint32_t>(tot_early)) : "memory");
+            }
+        }
         return;
     }
 
@@ -1674,22 +1780,38 @@ __global__ void k3_combine_l2_prefetch_kernel(
     const uint64_t p_grid = static_cast<uint64_t>(gridDim.x - n_comb);
     uint32_t acc = 0u;
 
-    // Stream wqa_wkva -> wq_b -> wo_a in ~3.3 MiB (~2.7 us) waves, checking GPU-L2 d_seq_state[2] before EVERY wave!
-    constexpr uint64_t STRIPE_SECS = 1024ULL;
-    const uint64_t secs_per_wave = p_grid * STRIPE_SECS;
-
-    for (uint64_t wave = 0ULL; wave < total_sec; wave += secs_per_wave) {
-        if (wave > 0ULL) {
-            if (tid == 0) {
-                s_stop = (k3_ld_acq_gpu_u64(&d_seq_state[2]) >= expected) ? 1 : 0;
+    // Wave 0 (~3.3 MiB, 2.7 us) runs unconditionally during PCIe BF16 combine; subsequent waves step
+    // at single-sector-per-thread (256 sectors = 8 KiB/CTA, ~0.7 us) granularity so prefetch stops
+    // within <0.4 us the instant CPU completion signals GPU-L2 d_seq_state[2]!
+    constexpr uint64_t WAVE0_SECS = 1024ULL;
+    const uint64_t wave0_total = p_grid * WAVE0_SECS;
+    {
+        const uint64_t base0 = p_bid * WAVE0_SECS;
+        const uint64_t end0 = min(base0 + WAVE0_SECS, total_sec);
+        for (uint64_t s = base0 + static_cast<uint64_t>(tid); s < end0; s += blockDim.x) {
+            uint4 v;
+            if (s < wqa_sec32) {
+                v = k3_ld_global_ca_v4(d_next_wqa + (s << 1));
+            } else if (s < wqa_sec32 + wqb_sec32) {
+                v = k3_ld_global_ca_v4(d_next_wqb + ((s - wqa_sec32) << 1));
+            } else {
+                v = k3_ld_global_ca_v4(d_next_woa + ((s - wqa_sec32 - wqb_sec32) << 1));
             }
-            __syncthreads();
-            if (s_stop) break;
+            acc ^= v.x;
         }
+    }
 
-        const uint64_t base = wave + p_bid * STRIPE_SECS;
-        const uint64_t end = min(base + STRIPE_SECS, total_sec);
-        for (uint64_t s = base + static_cast<uint64_t>(tid); s < end; s += blockDim.x) {
+    constexpr uint64_t SUB_SECS = 256ULL;
+    const uint64_t sub_per_wave = p_grid * SUB_SECS;
+    for (uint64_t wave = wave0_total; wave < total_sec; wave += sub_per_wave) {
+        if (tid == 0) {
+            s_stop = (k3_ld_acq_gpu_u64(&d_seq_state[2]) >= expected) ? 1 : 0;
+        }
+        __syncthreads();
+        if (s_stop) break;
+
+        const uint64_t s = wave + p_bid * SUB_SECS + static_cast<uint64_t>(tid);
+        if (s < total_sec) {
             uint4 v;
             if (s < wqa_sec32) {
                 v = k3_ld_global_ca_v4(d_next_wqa + (s << 1));
@@ -1859,11 +1981,14 @@ __global__ void k3_mhc_pregate_fused_top8_kernel(
             static_cast<uint32_t>(top8[6]) | (static_cast<uint32_t>(top8[7]) << 16)
         );
         const uint2 p1 = make_uint2(static_cast<uint32_t>(layer_id), found);
-        *reinterpret_cast<uint4*>(&mb_abort_pad_u32[0]) = p0;
-        *reinterpret_cast<uint2*>(&mb_abort_pad_u32[4]) = p1;
         const uint32_t next_seq = (*d_pregate_seq_u32) + 1u;
         *d_pregate_seq_u32 = next_seq;
-        k3_st_rel_sys_u32(&mb_abort_pad_u32[7], next_seq);
+        asm volatile("st.volatile.global.v4.u32 [%0], {%1, %2, %3, %4};"
+                     :: "l"(&mb_abort_pad_u32[0]), "r"(p0.x), "r"(p0.y), "r"(p0.z), "r"(p0.w) : "memory");
+        asm volatile("st.volatile.global.v2.u32 [%0], {%1, %2};"
+                     :: "l"(&mb_abort_pad_u32[4]), "r"(p1.x), "r"(p1.y) : "memory");
+        asm volatile("st.volatile.global.u32 [%0], %1;"
+                     :: "l"(&mb_abort_pad_u32[7]), "r"(next_seq) : "memory");
     }
 }
 
@@ -1898,12 +2023,17 @@ __global__ void k3_mhc_pregate_gemv_kernel(
     for (int t = 0; t < MT; ++t) acc[t] = 0.0f;
 
     const uint4* w_row = reinterpret_cast<const uint4*>(d_router_w + static_cast<size_t>(e) * DS41_HIDDEN_SIZE);
+    uint4 w_buf[5];
     #pragma unroll
-    for (int i = tid; i < (DS41_HIDDEN_SIZE >> 3); i += 128) {
-        uint4 wv;
-        asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
-                     : "=r"(wv.x), "=r"(wv.y), "=r"(wv.z), "=r"(wv.w)
-                     : "l"(w_row + i), "l"(ef_pol));
+    for (int k = 0; k < 5; ++k) {
+        asm("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+            : "=r"(w_buf[k].x), "=r"(w_buf[k].y), "=r"(w_buf[k].z), "=r"(w_buf[k].w)
+            : "l"(w_row + tid + (k << 7)), "l"(ef_pol));
+    }
+    #pragma unroll
+    for (int k = 0; k < 5; ++k) {
+        const int i = tid + (k << 7);
+        const uint4 wv = w_buf[k];
         const float2 fw0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.x));
         const float2 fw1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.y));
         const float2 fw2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.z));
@@ -2013,11 +2143,14 @@ __global__ void k3_mhc_pregate_top8_kernel(
             static_cast<uint32_t>(top8[6]) | (static_cast<uint32_t>(top8[7]) << 16)
         );
         const uint2 p1 = make_uint2(static_cast<uint32_t>(layer_id), found);
-        *reinterpret_cast<uint4*>(&mb_abort_pad_u32[0]) = p0;
-        *reinterpret_cast<uint2*>(&mb_abort_pad_u32[4]) = p1;
         const uint32_t next_seq = (*d_pregate_seq_u32) + 1u;
         *d_pregate_seq_u32 = next_seq;
-        k3_st_rel_sys_u32(&mb_abort_pad_u32[7], next_seq);
+        asm volatile("st.volatile.global.v4.u32 [%0], {%1, %2, %3, %4};"
+                     :: "l"(&mb_abort_pad_u32[0]), "r"(p0.x), "r"(p0.y), "r"(p0.z), "r"(p0.w) : "memory");
+        asm volatile("st.volatile.global.v2.u32 [%0], {%1, %2};"
+                     :: "l"(&mb_abort_pad_u32[4]), "r"(p1.x), "r"(p1.y) : "memory");
+        asm volatile("st.volatile.global.u32 [%0], %1;"
+                     :: "l"(&mb_abort_pad_u32[7]), "r"(next_seq) : "memory");
     }
 }
 

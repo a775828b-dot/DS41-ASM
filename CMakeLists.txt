@@ -49,10 +49,12 @@ add_library(ds41_asm SHARED
     csrc/engine_zen4.cpp
     csrc/tiered_kvstore_uring.cpp
     csrc/stage_dma_and_nvme_p2p.cpp
+    csrc/rest_dual_corpus.cpp
     kernels_sm120/k1_mhc_norm_mxfp8.cu
     kernels_sm120/k2_fp4_mla_stream_topk.cu
     kernels_sm120/k3_invrope_woa_wob_post.cu
     kernels_sm120/k5_moe_m16n8k32_and_ebd.cu
+    kernels_sm120/k6_tridraft_funnel_specinfer.cu
     kernels_sm120/megakernel_decode_sm120.cu
 )
 
@@ -124,6 +126,18 @@ target_compile_options(test_m4a_bare_runtime PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:${DS41_CUDA_FLAGS}>
 )
 target_link_libraries(test_m4a_bare_runtime PRIVATE ds41_asm)
+
+# ---- M4b Tri-Source Lossless Draft (Full-1M SAM + REST + N-gram) & T8 Dynamic Tree SpecInfer ----
+add_executable(test_m4b_tridraft_specinfer tests/test_m4b_tridraft_specinfer.cu)
+target_compile_options(test_m4b_tridraft_specinfer PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:${DS41_CUDA_FLAGS}>
+)
+target_link_libraries(test_m4b_tridraft_specinfer PRIVATE ds41_asm)
+
+enable_testing()
+add_test(NAME m1_vram_layout COMMAND test_m1_vram_layout)
+add_test(NAME m4a_bare_runtime COMMAND test_m4a_bare_runtime)
+add_test(NAME m4b_tridraft_specinfer COMMAND test_m4b_tridraft_specinfer)
 
 option(DS41_BUILD_ASAN_TESTS "Build ASan/UBSan CPU verification target" ON)
 if(DS41_BUILD_ASAN_TESTS)

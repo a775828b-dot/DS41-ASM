@@ -113,8 +113,10 @@ alignas(64) static uint8_t g_vbmi_shift64[64];
 alignas(64) static uint8_t g_vbmi_sel64[64];
 alignas(64) static uint8_t g_s2b_bit_idx64[64];
 static std::once_flag g_tables_once;
+static std::atomic<bool> g_tables_ready{false};
 
 static void init_ds41_tables() {
+    if (__builtin_expect(g_tables_ready.load(std::memory_order_acquire), 1)) return;
     std::call_once(g_tables_once, []() {
         static const float kFp4[16] = {
             0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
@@ -146,6 +148,7 @@ static void init_ds41_tables() {
         for (int i = 0; i < 64; ++i) {
             g_s2b_bit_idx64[i] = static_cast<uint8_t>((i & 31) * 2);
         }
+        g_tables_ready.store(true, std::memory_order_release);
     });
 }
 
@@ -188,8 +191,8 @@ __attribute__((always_inline)) static inline __m512bh unpack_mxfp4_32_lut(
     return (__m512bh)_mm512_permutexvar_epi8(idx, lut);
 }
 
-// AVX-512 VBMI 0-ULP XFW2-s2b decoder (handles 64+16=80 scales in 8 vector ops, 0 scalar loop!)
-static void decode_s2b_vec_avx512(
+// AVX-512 VBMI 0-ULP XFW2-s2b decoder (handles 64+16=80 and 64+8=72 scales in pure vector ops, 0 scalar loop!)
+__attribute__((always_inline)) static inline void decode_s2b_vec_avx512(
     const uint8_t* __restrict__ src_hdr,
     size_t n_blocks,
     const uint8_t* __restrict__ esc_static,
@@ -226,6 +229,14 @@ static void decode_s2b_vec_avx512(
                 __m128i vals = _mm_add_epi8(_mm_and_si128(sh, mask_03_xmm), _mm_set1_epi8(static_cast<char>(tag)));
                 _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_scales + c_off + done), vals);
                 done += 16;
+            } else if (m - done == 8) {
+                uint16_t packed2 = 0;
+                std::memcpy(&packed2, cp + 1 + (done >> 2), 2);
+                __m128i qv = _mm_cvtsi64_si128(static_cast<long long>(packed2));
+                __m128i sh = _mm_multishift_epi64_epi8(shift_2b_xmm, qv);
+                __m128i vals = _mm_add_epi8(_mm_and_si128(sh, mask_03_xmm), _mm_set1_epi8(static_cast<char>(tag)));
+                _mm_storel_epi64(reinterpret_cast<__m128i*>(dst_scales + c_off + done), vals);
+                done += 8;
             }
             while (done < m) {
                 uint8_t delta = (cp[1 + (done >> 2)] >> ((done & 3) * 2)) & 0x03u;
@@ -320,7 +331,7 @@ __attribute__((always_inline)) static inline __m128 apply_gated_act4(
     return _mm_mul_ps(_mm_mul_ps(g, sig), u);
 }
 
-__attribute__((noinline)) static void store_act_batch_bf16(
+__attribute__((always_inline)) static inline void store_act_batch_bf16(
     uint32_t act_kind, float act_limit, float act_up_cap,
     const float* __restrict__ gv,
     const float* __restrict__ uv,
@@ -477,7 +488,12 @@ __attribute__((noinline)) static void gu_tile_lut_zmm(
             if (rr + R_ROWS + r < r1) {
                 const uint8_t* pf = e_base + static_cast<size_t>(rr + R_ROWS + r) * row_bytes;
                 _mm_prefetch(reinterpret_cast<const char*>(pf), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(pf + 64), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(pf + 128), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(pf + 192), _MM_HINT_T0);
                 _mm_prefetch(reinterpret_cast<const char*>(pf + 256), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(pf + 320), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(pf + 384), _MM_HINT_T0);
             }
             if constexpr (SCALE_2B) {
                 decode_s2b_vec_avx512(rowp, n_blocks, esc_static, esc_static_len, esc_dyn, esc_dyn_len, sg_buf[r]);
@@ -504,13 +520,14 @@ __attribute__((noinline)) static void gu_tile_lut_zmm(
 
         for (size_t b = 0; b < n_blocks; ++b) {
             if constexpr (R_ROWS == 1) {
+                if ((b & 1u) == 0u && b + 12u < n_blocks) {
+                    _mm_prefetch(reinterpret_cast<const char*>(ws[0] + b * 32 + 384), _MM_HINT_T0);
+                }
                 __m512bh wg = unpack_mxfp4_32_lut(ws[0] + b * 32, sg[0][b], shift64, sel64, mask1e);
                 __m512bh wu = unpack_mxfp4_32_lut(ws[0] + b * 32 + 16, su[0][b], shift64, sel64, mask1e);
                 #pragma GCC unroll 8
                 for (int t = 0; t < MT; ++t) {
-                    __m512i x_raw = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xs[t] + b * 32));
-                    asm("" : "+v"(x_raw));
-                    __m512bh xb_t = (__m512bh)x_raw;
+                    __m512bh xb_t = (__m512bh)_mm512_loadu_si512(reinterpret_cast<const __m512i*>(xs[t] + b * 32));
                     ag[0][t] = _mm512_dpbf16_ps(ag[0][t], wg, xb_t);
                     au[0][t] = _mm512_dpbf16_ps(au[0][t], wu, xb_t);
                 }
@@ -518,9 +535,13 @@ __attribute__((noinline)) static void gu_tile_lut_zmm(
                 __m512bh xb[MT];
                 #pragma GCC unroll 4
                 for (int t = 0; t < MT; ++t) {
-                    __m512i x_raw = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xs[t] + b * 32));
-                    asm("" : "+v"(x_raw));
-                    xb[t] = (__m512bh)x_raw;
+                    xb[t] = (__m512bh)_mm512_loadu_si512(reinterpret_cast<const __m512i*>(xs[t] + b * 32));
+                }
+                if ((b & 1u) == 0u && b + 12u < n_blocks) {
+                    #pragma GCC unroll 4
+                    for (int r = 0; r < R_ROWS; ++r) {
+                        _mm_prefetch(reinterpret_cast<const char*>(ws[r] + b * 32 + 384), _MM_HINT_T0);
+                    }
                 }
                 #pragma GCC unroll 4
                 for (int r = 0; r < R_ROWS; ++r) {
@@ -671,6 +692,9 @@ __attribute__((noinline)) static void dn_tile_lut_zmm(
             if (rr + R_ROWS + r < r1) {
                 const uint8_t* pf = dn_base + static_cast<size_t>(rr + R_ROWS + r) * row_bytes;
                 _mm_prefetch(reinterpret_cast<const char*>(pf), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(pf + 64), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(pf + 128), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(pf + 192), _MM_HINT_T0);
                 _mm_prefetch(reinterpret_cast<const char*>(pf + 256), _MM_HINT_T0);
             }
             if constexpr (SCALE_2B) {
@@ -693,17 +717,22 @@ __attribute__((noinline)) static void dn_tile_lut_zmm(
 
         for (size_t b = 0; b < n_blocks; ++b) {
             if constexpr (MT >= 5 && R_ROWS == 2) {
+                if ((b & 3u) == 0u && b + 16u < n_blocks) {
+                    _mm_prefetch(reinterpret_cast<const char*>(ws[0] + b * 16 + 256), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(ws[1] + b * 16 + 256), _MM_HINT_T0);
+                }
                 __m512bh wd0 = unpack_mxfp4_32_lut(ws[0] + b * 16, sd[0][b], shift64, sel64, mask1e);
                 __m512bh wd1 = unpack_mxfp4_32_lut(ws[1] + b * 16, sd[1][b], shift64, sel64, mask1e);
                 #pragma GCC unroll 8
                 for (int t = 0; t < MT; ++t) {
-                    __m512i m_raw = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(mids[t] + b * 32));
-                    asm("" : "+v"(m_raw));
-                    __m512bh mb_t = (__m512bh)m_raw;
+                    __m512bh mb_t = (__m512bh)_mm512_loadu_si512(reinterpret_cast<const __m512i*>(mids[t] + b * 32));
                     a[0][t] = _mm512_dpbf16_ps(a[0][t], wd0, mb_t);
                     a[1][t] = _mm512_dpbf16_ps(a[1][t], wd1, mb_t);
                 }
             } else if constexpr (R_ROWS == 1) {
+                if ((b & 3u) == 0u && b + 16u < n_blocks) {
+                    _mm_prefetch(reinterpret_cast<const char*>(ws[0] + b * 16 + 256), _MM_HINT_T0);
+                }
                 __m512bh wd0 = unpack_mxfp4_32_lut(ws[0] + b * 16, sd[0][b], shift64, sel64, mask1e);
                 #pragma GCC unroll 8
                 for (int t = 0; t < MT; ++t) {
@@ -714,9 +743,13 @@ __attribute__((noinline)) static void dn_tile_lut_zmm(
                 __m512bh mb[MT];
                 #pragma GCC unroll 4
                 for (int t = 0; t < MT; ++t) {
-                    __m512i m_raw = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(mids[t] + b * 32));
-                    asm("" : "+v"(m_raw));
-                    mb[t] = (__m512bh)m_raw;
+                    mb[t] = (__m512bh)_mm512_loadu_si512(reinterpret_cast<const __m512i*>(mids[t] + b * 32));
+                }
+                if ((b & 3u) == 0u && b + 16u < n_blocks) {
+                    #pragma GCC unroll 4
+                    for (int r = 0; r < R_ROWS; ++r) {
+                        _mm_prefetch(reinterpret_cast<const char*>(ws[r] + b * 16 + 256), _MM_HINT_T0);
+                    }
                 }
                 #pragma GCC unroll 4
                 for (int r = 0; r < R_ROWS; ++r) {
@@ -1366,9 +1399,15 @@ void ds41_zen4_worker_moe_s2b(
     if (n_tok <= kL1MaxTok && width <= kL1MaxW) {
         alignas(64) float local_buf[kL1MaxTok * kL1MaxW];
         if (ctx->out_bf16 != nullptr) {
+            const __m512 z0 = _mm512_setzero_ps();
             for (uint32_t t = 0; t < n_tok; ++t) {
                 if (tok_is_active(ctx->active_tok_mask, t)) {
-                    std::memset(local_buf + static_cast<size_t>(t) * width, 0, width * sizeof(float));
+                    float* zp = local_buf + static_cast<size_t>(t) * width;
+                    uint32_t j = 0;
+                    for (; j + 16u <= width; j += 16u) {
+                        _mm512_storeu_ps(zp + j, z0);
+                    }
+                    for (; j < width; ++j) zp[j] = 0.0f;
                 } else if (!ctx->skip_inactive_zero) {
                     std::memset(ctx->out_bf16 + static_cast<size_t>(t) * h + out_col, 0, width * sizeof(uint16_t));
                 }
