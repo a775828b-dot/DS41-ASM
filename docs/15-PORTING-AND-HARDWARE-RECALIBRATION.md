@@ -152,16 +152,83 @@ $$\text{dyn\_swaps}_{\max} = \max\left(1,\ \left\lfloor \frac{T_{\text{wire}}}{t
 
 ---
 
-## 三、跨机迁移一键闭环验收清单（Fail-Closed Checklist）
+## 三、扩展并发度（`c = 1 → c > 1`）与扩展三级 KV 容量操作指南
 
-完成上述参数标定后，按顺序执行以下 6 步验收，全部 `PASS` 方可投入生产服务：
+`DS41-ASM` 默认出厂配置针对 **`c = 1 · 1M` 超级单发低延迟** 固化了捕获图与显存切分；但其底层 C++/CUDA 算子（`Op-2A/2B/2C` 的 `[B, K, V]` 批签名、`k1/k3/k5` 任意拼批行数 $M_{\text{tot}}$、`k6` 多槽位 `d_row_slots_i32[B]`）、三级分层 KV 存储（`VRAM ↔ DDR5 ZKV1 ↔ 4×NVMe io_uring`）以及 `ds41-asm-server` 异步网关均原生支持多并发与超大 KV 池扩展。按以下操作步骤即可安全扩容。
+
+### 1. 扩展三级 KV 缓存容量（Tier-0 显存 ↔ Tier-1 DDR5 `ZKV1` ↔ Tier-2 `4×NVMe`）
+
+#### （1）物理字节账本与热槽置换算术
+`DeepSeek-V4.1-Flash` 在本引擎中采用 `DeepInfer FP4` + `L2/L8/L14` `c=2 Compressor` + `L20` 全长联合分页布局：
+- **单 token 分页 KV 占用**：严格固定为 **`DS41_KV_BYTES_PER_TOK = 890 B/tok`**（每 `128`-token 逻辑页 `DS41_KV_PAGE_BYTES = 113,920 B`，NVMe `O_DIRECT` 4K 对齐槽 `DS41_KV_NVME_SLOT_BYTES = 114,688 B`）；即 **每 `+1.00M` tokens 分页 KV 仅需 `848.8 MiB`（`0.829 GiB`）存储空间**。
+- **每活跃会话固定状态**：`43L × 128 × 528 B = 2.775 MiB` SWA 滑窗环；非 128 奇数位精确续写快照约 `2.902 MiB`/快照（`ds41_exact_snapshot_t`）。
+- **显存热槽 $S$ 与显存 KV 置换比**：40 层每增减 `1` 个常驻专家热槽（$\Delta S = 1$）对应 `40 × 18,796,544 B = 717.03 MiB`（`0.7002 GiB`）VRAM，即 **每下调 $\Delta S = 1$ 可直接置换出约 `+880K` tokens 的纯显存 Tier-0 KV 容量**。
+
+#### （2）三级扩容实操步骤
+
+| 扩容层级 | 适用场景 | 核心参数 / 接口 | 容量增益与硬性红线 |
+| :--- | :--- | :--- | :--- |
+| **操作 A：扩容 Tier-1 主机 DDR5 `ZKV1`（免重导，首选）** | 多轮 Agent 分支回溯、多会话高频切换、`1M` 长前缀热复用 | `ds41-asm-server --host-kv-gib <GiB>`（C ABI：`ds41_rt_config_t::host_kv_gib` / `ram_tier_bytes`） | `16 GiB ≈ 19.3M tok` → **`64 GiB ≈ 77.2M tok`**（`384G` 主机推荐）→ **`128 GiB ≈ 154.5M tok`**（`512G+` 主机推荐）。采用 `MPOL_INTERLEAVE + MADV_HUGEPAGE` 可分页内存，**`VmLck` 增量 `= 0 B`**（不占 `22 GiB` 锁页上限），须保留 `>= 48 GiB` 系统空闲内存确保 `SwapDelta == 0 B`。 |
+| **操作 B：扩容 Tier-0 纯显存活跃 KV（热槽置换 / 大显存卡）** | 单卡驻留 `2M–6M+` 纯显存活跃上下文，或多并发长上下文同时解码 | `ds41-asm-server --hot-slots <S>` + `ds41_m4a_plan_unified_vram(...)`（若改图上限则重导 `--core`） | **`72 GB` 卡**：将 `S` 从 `61..63` 下调至 `55..57`（或纯文本场景加 `--disable-vision` 释放常驻 `32L ViT`），即可将纯显存活跃 KV 扩至 **`3.5M–5.0M` tokens**；**`96 GB` 卡**：设 `S = 88` 可同时拥有 `~82%` 专家命中率与 **`4.0M+` tokens** 纯显存 KV（保底 `>= 1.50 GiB` 驱动余量，`hot_slot_vmm_evictions == 0`）。 |
+| **操作 C：扩容 Tier-2 `4×NVMe` 条带持久化池** | 跨天/跨百会话超大规模项目前缀库与奇数位快照持久化（百亿 token 级） | `ds41_tiered_kv_config_t::nvme_tier_bytes` + `nvme_dirs[0..3]`（`uring_qd = 256`） | 默认 `100 GiB`（`~120M` tokens）可线性扩至 **`500 GiB – 2 TiB`**（`~0.6B–2.4B` tokens），4 盘 `O_DIRECT` 聚合读取 `17.06 GB/s`；挂载路径**严禁位于根分区 `'/'`**（`root_fs_guard_passed == 1` 硬护栏）。 |
+
+```bash
+# 示例 1：384 GiB 主机免重导将 DDR5 二级 KV 池从 16 GiB 扩至 64 GiB（约 +77.2M 缓存 tokens，0 VmLck 增量）
+./rust_gateway/target/release/ds41-asm-server \
+  --bind 127.0.0.1:29528 \
+  --model-dir /path/to/DeepSeek-V4.1-Flash \
+  --core /path/to/compiled_core \
+  --pool /path/to/s2b_pool/manifest.json \
+  --hot-slots 61 --host-kv-gib 64 --dyn-swaps 3
+
+# 示例 2：扩容 4xNVMe 三级条带池后运行 '/' 拒写护栏、memcmp==0 与奇数位快照校验
+./build/test_m3_tiered_kv_and_snapshot \
+  --nvme-dir /mnt/nvme0/kv --nvme-dir /mnt/nvme1/kv \
+  --nvme-dir /mnt/nvme2/kv --nvme-dir /mnt/nvme3/kv
+```
+
+---
+
+### 2. 扩展并发度操作指南（`c = 1 → c = 2..8` 多并发连续批处理）
+
+将引擎从单流 `c = 1` 扩展到多并发 `c = B`（双路工作站单卡推荐甜点 **`B = 2..4`**，`96 GB+` 大显存卡推荐 **`B = 4..8`**）时，需协调 **CUDA Graph 批维度、总投机宽度 $M_{\text{tot}}$、多槽显存/SAM 预算与网关缓存槽数** 四个环节：
+
+#### 第 1 步：扩展捕获 CUDA Graph 批尺寸并收紧单流树宽（控制 $M_{\text{tot}} = B \times M$）
+- **重导多批核心（`--core`）**：默认核心仅捕获 `B = 1`（`1×2 .. 1×10`）投机图以压榨单流延迟。开启 `c = B` 并发时，需在核心导图矩阵中加入目标 `batch_capacity` 档位：
+  - **`B = 1`**：保持 `1×4 .. 1×10` 动态三源投机（$M_{\text{tot}} \le 10$）；
+  - **`B = 2`**：捕获 `2×4` 与 `2×6`（$M_{\text{tot}} \in [8, 12]$）；
+  - **`B = 4`**：捕获 `4×2` 与 `4×3`（$M_{\text{tot}} \in [8, 12]$）；
+  - **`B = 8`**：捕获标准 `B = 8, M = 1` 解码图或 `8×2` 轻量投机图（$M_{\text{tot}} \in [8, 16]$）。
+- **物理约束准则**：在 `S = 61..63`（`~70%` 热槽命中率）下，双路 Zen 4 `8-NUMA` 每步冷专家计算耗时随总验证行数 $M_{\text{tot}} = \sum_{b=1}^{B} M_b$ 近似线性增长。**将并发总验证行数控制在 $M_{\text{tot}} \le 12..16$**，可在保持单步延迟 `~22–30 ms` 的同时让总有效吞吐随并发度显著提升；若在 `B = 8` 下强开宽投机（$M_{\text{tot}} \ge 48$），CPU 冷路由将撞上内存带宽墙并拉高全批 TTFT/TPOT。
+
+#### 第 2 步：核算多并发活跃 KV、SWA 环与 `GPU SAM` 槽位预算
+1. **显存活跃 KV 总量约束**：须保证 Tier-0 纯显存 KV 容量覆盖所有并发活跃流的当前上下文之和（$N_{\text{VRAM\_KV}} \ge \sum_{b=1}^{B} L_{\text{active}, b}$），避免解码期发生跨层换页抖动：
+   - 例如 `B = 4` 路并发、每路平均 `256K` 上下文（合计 `1.0M` tokens），现有 `S = 61..63`（`1.19M–2.33M` 显存 KV）可直接承载；
+   - 若需 `B = 4` 路并发**同时跑满 `1M` 上下文**（合计 `4.0M` 活跃 tokens $\approx 3.32\text{ GiB}$ VRAM），在 `72 GB` 卡上将 `--hot-slots` 下调至 **`57`**（置换出 `2.80 GiB` VRAM）即可零驱逐装下。
+2. **多槽位 `SWA` 与三源草稿隔离**：
+   - 每个并发请求槽 `slot_id` 独立占用 `2.775 MiB` SWA 环与 `DeviceRequestState` 行；
+   - `ds41_m4b_gpu_sam_*` 与 `ds41_m4b_apply_session_ngram_prior_*` 均通过 `d_row_slots_i32[B]` 按槽寻址：高并发下可将 `81.01 MiB` 设备端 `SAM` 按槽分区（如 `4 × 256K`）或按并发槽数线性扩至 `B × 81.01 MiB`（`B = 4` 仅占 `324 MiB` VRAM），而主机侧 `274 MiB` `REST` 仓库语料库天然支持多线程只读零拷贝共享（`0 B VmLck`）。
+
+#### 第 3 步：多并发下的 `M_e^*` 拼批预填与 `W-TinyLFU` `dyn_swaps` 防抖
+- **拼批预填交点不变**：双总线交点 $M_e^* = (t_{\text{PCIe}} - t_{\text{mem}}) / c_{\text{route}}$ 定义在 **单冷专家当步累计命中 token 数** 上，多请求 Chunked Prefill 拼批时 `expert_token_counts[e]` 自动聚合全批流量，无需修改 $M_e^*$ 常数。
+- **收紧 `dyn_swaps` 防跨流热槽颠簸**：当 `B >= 4` 且并发请求属于不同领域（如一路写代码、一路做长文问答）时，专家工作集发散会加剧热槽替换竞争。建议将 `--dyn-swaps` 从单流最优的 `3` 调至 **`1..2`**，确保后台换槽绝不溢出 `post_l39` `CE0` 着陆窗（`<= 1,180 µs`）且不反复冲刷对手流的热专家。
+
+#### 第 4 步：网关工作线程与增量分词/Radix 前缀槽位同步放大
+- **网关缓存槽位（`rust_gateway/src/`）**：`c = 1` 默认配置下 `IncrementalTokenizer`（`inc_tokenizer.rs` `max_cache_entries = 16`）与 `RadixTreeCore::new(16)` 保存最近 16 条会话链。当并发会话数扩至 `B`（或连接池轮询 `N` 个活跃 Agent 会话）时，应将二者容量同步调至 **`>= max(64, 4 * N)`**（并将 `VisionSentinelCache::new(128)` 扩至 `256..512`），防止并发会话互相挤出 Tier-1 `RawBlake3FastPath` 前缀哈希槽。
+- **Tokio I/O 核隔离红线**：`rust_gateway/src/main.rs` 默认使用 `worker_threads(4)`；在 `B >= 8` 高并发流式 SSE + 多图解码下可调至 `worker_threads(8)`，但网关线程必须通过 `taskset` / `sched_setaffinity` **严格限制在 16 个非计算 I/O SMT 核**（参考双路机为 `[70,71,78,79,86,87,94,95,102,103,110,111,118,119,126,127]`）内，**严禁抢占 112 个 `ds41_hybrid` `AVX-512` 计算核**，否则单个计算车道被抢占就会拖慢全批 40 层同步栅栏。
+
+---
+
+## 四、跨机迁移与扩容一键闭环验收清单（Fail-Closed Checklist）
+
+完成上述参数标定或并发/KV 扩容后，按顺序执行以下 7 步验收，全部 `PASS` 方可投入生产服务：
 
 1. **工具链与零溢出审计**：编译 `Release` 目标，核验所有 `.cu` / `.sm_120a.cubin`（或 `sm_100a`）均为 **`0` stack frame / `0` register spill**，且 `objdump -d libds41_asm.so` 中 `AVX-512 BF16` 微核零 ZMM 栈溢出。
 2. **算子与存储单测全绿**：
    ```bash
    ctest --test-dir build --output-on-failure
    ```
-   确认 `test_m1_vram_layout`、`test_m1_k2_indexer`、`test_m1_optane_engram`、`test_m1_pyramid_prefill`、`test_m2_sm120_megakernel`、`test_m2_zen4_engine`、`test_m3_tiered_kv_and_snapshot`、`test_m3_dualbus_and_ebd`、`test_m4a_bare_runtime`、`test_m4b_tridraft_specinfer` 全绿通过。
+   确认 `test_m1_vram_layout`、`test_m1_k2_indexer`、`test_m1_optane_engram`、`test_m1_pyramid_prefill`、`test_m2_sm120_megakernel`、`test_m2_zen4_engine`、`test_m3_tiered_kv_and_snapshot`、`test_m3_dualbus_and_ebd`、`test_m4a_bare_runtime`、`test_m4b_tridraft_specinfer` 及 `ds41-asm-server --self-check` 全绿通过。
 3. **`nsys` 图内节点与步间空隙硬核验**：
    - `DSAFusedIndexerKernel == 0`（全预填 + 全解码均走流式 `k2`）；
    - `Op-2A / Op-2B / Op-2C > 0`、`W4A16TopKSumKernel > 0`、`MoETinyDecode == 0`；
@@ -173,5 +240,7 @@ $$\text{dyn\_swaps}_{\max} = \max\left(1,\ \left\lfloor \frac{T_{\text{wire}}}{t
 5. **智力无损与奇数位跨进程逐位确定性核验**：
    - 官方 `copy_test (c=1, T=0, 8 chunks)` 实测 **`0/8` 错误块**；
    - `M=1 / M=4 / M=6 / Tri-Draft` 在非 128 对齐奇数位（`505 / 1,027 / 2,053`）跨进程快照恢复续写 **`max_logprob_abs_diff == 0.0`** 且投机接受长度 $\tau$ 零坍塌。
-6. **长稳与宿主机零污染恢复核验**：
-   - 连续 `>= 5,000`（生产封板 `>= 50,000`）验证步 `0` 崩溃、`0` 超时、`HugePages_Total == 0`、`SwapDelta == 0 B`、首尾显存零漂移；服务停止后 GPU 回到空闲且 CPU 100% 恢复 `schedutil + n/a`。
+6. **并发槽位隔离、断连回收与三级 KV 命中核验（扩容必测）**：
+   - 在满目标并发 `c = B` 混合长短上下文请求下，验证多会话 `RawBlake3FastPath` / `prompt_cache_hit_tokens` 零串槽、中途客户端断连（`sse_tx.is_closed()`）单槽毫秒级干净释放且其余活跃流零报错，Tier-1 `ZKV1` / Tier-2 `4×NVMe` 换入换出 `0` 损坏。
+7. **长稳与宿主机零污染恢复核验**：
+   - 连续 `>= 5,000`（生产封板 `>= 50,000`）验证步 `0` 崩溃、`0` 超时、`HugePages_Total == 0`、`VmLck <= 22.0 GiB`、`SwapDelta == 0 B`、首尾显存零漂移；服务停止后 GPU 回到空闲且 CPU 100% 恢复 `schedutil + n/a`。

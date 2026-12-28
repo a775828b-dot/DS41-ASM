@@ -217,6 +217,9 @@ DS41-ASM/
 - **GPU 架构后缀与副流 `K3` SMEM 共驻**：对齐 `sm_120a` / `sm_100a` 与持久 L2 上限，确保副流 `K3`（参考卡 `144 CTA × 16 KiB` 2-Stage XOR-Swizzled SMEM）不挤压主流 MoE 共驻，且全核 `0` stack / `0` spill、全 43 层锁定 `W4A16TopKSumKernel` 确定性归约与 Multi-CTA `Op-2A/2B/2C` 采样。
 - **显存热槽 $S$、`CE0` 着陆窗与三源树宽门控**：按显存容量重设热槽 $S$（`72 GB → S=63`、`96 GB → S=92..95`，预留 `81.01 MiB` `Full-1M GPU SAM` 与 `>= 1.25 GiB` 驱动余量，`0` VMM 驱逐），按 `post_l39`（`<= 1,180 µs`）限制 `dyn_swaps`（PCIe 5.0 为 `3`、PCIe 4.0 为 `1`），并用 `calibrate_confidence_and_probe.py` 重标定 `T8` 10-bin 生存率表。
 - **NUMA 非对称权重、OS 方案 `B` 与双级存储**：按节点数重切 `XFW2-s2b`、设置独享核与 SMT 车道 `19 : 10` 分区权重及 `MPOL_INTERLEAVE` 激活缓冲；仅对计算核启用 `performance + pm_qos`（严禁全局 `cpu_dma_latency=0`），冷启前清理模型池页缓存确保 `VmLck <= 22.0 GiB`、`HugePages == 0`、`SwapDelta == 0 B`，并按 SSD 随机读延迟调整 Engram `io_uring` `QD`。
+- **扩展三级 KV 容量与多并发（`c = 1 → c = 2..8`）操作速查**（完整步骤与公式见 **[文档 15 第三节](docs/15-PORTING-AND-HARDWARE-RECALIBRATION.md#三扩展并发度c--1--c--1与扩展三级-kv-容量操作指南)**）：
+  - **三级 KV 扩容（`890 B/tok` ≈ `0.83 GiB / 1M tok`）**：① *免重导扩 DDR5 二级池*：调大 `ds41-asm-server --host-kv-gib 64..128`（`64 GiB ≈ +77.2M tok`，`MPOL_INTERLEAVE` 可分页内存 **`0 B VmLck` 增量**）；② *扩纯显存 Tier-0 KV*：在 `72 GB` 卡每下调 `--hot-slots` `ΔS = 1` 置换 `+0.70 GiB VRAM ≈ +880K` 显存 KV（`96 GB` 卡设 `S=88` 可同时拥有 `4M+` 显存 KV），纯文本场景加 `--disable-vision` 可额外释放常驻 `32L ViT`；③ *扩 `4×NVMe` 三级池*：调大 `ds41_tiered_kv_config_t::nvme_tier_bytes`（`100 GiB → 2 TiB`，严禁挂载于根分区 `'/'`）。
+  - **多并发扩容（`c = B`）**：① 重导含 `B ∈ {1,2,4,8}` 档位的 `--core` 捕获图，并按 CPU 冷专家算力墙收敛单步总验证行数 **$M_{\text{tot}} = B \times M \le 12..16$**（如 `B=2` 配 `2×4/2×6`、`B=4` 配 `4×2/4×3`、`B=8` 配 `M=1..2`）；② 确保显存 KV $\ge \sum_{b=1}^{B} L_{\text{active},b}$ 且跨领域并发时将 `--dyn-swaps` 收紧至 `1..2` 防热槽颠簸；③ 同步放大 `rust_gateway` 的 `IncrementalTokenizer` / `RadixTreeCore` 会话槽至 `>= 4B`，并将 Tokio 线程严格绑在 `16` 个非计算 I/O SMT 核内（绝不侵入 `112` 个 MoE 计算核）。
 
 ---
 
