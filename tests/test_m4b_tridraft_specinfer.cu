@@ -103,6 +103,7 @@ struct Test1Metrics {
     bool     deep_24tok_defeated_decoy{false};
     bool     bridge_3tok_graft_ok{false};
     bool     ambiguous_6gram_rejected{false};
+    bool     wrap_2m_no_stale_cycle_ok{false};
     bool     idle_smt_16core_disjoint{false};
     bool     pass{false};
 };
@@ -264,6 +265,125 @@ static Test1Metrics run_test1_device_full_1m_sam() {
     CHECK_CUDA(cudaMemcpy(&h_hit_c, d_hit, sizeof(h_hit_c), cudaMemcpyDeviceToHost));
     m.ambiguous_6gram_rejected = (h_hit_c.matched == 0);
 
+    // Query 1D: Multi-Epoch (> 2.2M cumulative tokens, 2x 1M wraparounds) Online-Graph SAM Wraparound
+    // Regression Test — verifies `k6_gpu_sam_clear_online_ht6_kernel` zeroes `v.edges` & `v.edge_next`
+    // across 1M resets so reallocated SAM state IDs never alias prior-epoch overflow edges or cycle!
+    {
+        std::vector<int64_t> h_pref64(65536);
+        for (size_t i = 0; i < h_pref64.size(); ++i) {
+            h_pref64[i] = 10 + static_cast<int64_t>((i * 1315423911ULL) % 31ULL);
+        }
+        int64_t* d_pref64 = nullptr;
+        int32_t* d_live   = nullptr;
+        int32_t* d_slot   = nullptr;
+        int64_t* d_gen    = nullptr;
+        int64_t* d_cand   = nullptr;
+        int64_t* d_emit   = nullptr;
+        int32_t* d_ecnt   = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_pref64, 65536 * sizeof(int64_t)));
+        CHECK_CUDA(cudaMalloc(&d_live,   sizeof(int32_t)));
+        CHECK_CUDA(cudaMalloc(&d_slot,   sizeof(int32_t)));
+        CHECK_CUDA(cudaMalloc(&d_gen,    sizeof(int64_t)));
+        CHECK_CUDA(cudaMalloc(&d_cand,   8 * sizeof(int64_t)));
+        CHECK_CUDA(cudaMalloc(&d_emit,   8 * sizeof(int64_t)));
+        CHECK_CUDA(cudaMalloc(&d_ecnt,   sizeof(int32_t)));
+        CHECK_CUDA(cudaMemcpy(d_pref64, h_pref64.data(), 65536 * sizeof(int64_t), cudaMemcpyHostToDevice));
+
+        const int32_t h_live = 65536;
+        const int32_t h_slot = 0;
+        const int32_t h_ecnt = 6;
+        CHECK_CUDA(cudaMemcpy(d_live, &h_live, sizeof(int32_t), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_slot, &h_slot, sizeof(int32_t), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_ecnt, &h_ecnt, sizeof(int32_t), cudaMemcpyHostToDevice));
+
+        auto run_branching_decode_steps = [&](int64_t gen_val, int steps, uint64_t seed_base) {
+            CHECK_CUDA(cudaMemcpy(d_gen, &gen_val, sizeof(int64_t), cudaMemcpyHostToDevice));
+            SplitMix64 drng(seed_base);
+            int64_t h_c[8] = {};
+            int64_t h_e[8] = {};
+            for (int s = 0; s < steps; ++s) {
+                // Small 24-token alphabet forces heavy out_degree >= 8 overflow transitions in `v.edges`
+                h_c[0] = 10 + (drng.next_u64() % 24ULL);
+                for (int j = 0; j < 6; ++j) h_e[j] = 10 + (drng.next_u64() % 24ULL);
+                CHECK_CUDA(cudaMemcpy(d_cand, h_c, 8 * sizeof(int64_t), cudaMemcpyHostToDevice));
+                CHECK_CUDA(cudaMemcpy(d_emit, h_e, 8 * sizeof(int64_t), cudaMemcpyHostToDevice));
+                CHECK_DS41(ds41_m4b_gpu_sam_ingest_decode_graph_sm120(
+                    d_ws, m.ws_bytes, nullptr, 0ULL, d_slot, d_gen, d_cand, d_emit, d_ecnt, 1, 6, nullptr
+                ));
+            }
+        };
+
+        // Cross 1st 1M boundary (1,000,000 + 2 * 65,536 > 1,048,576) and exercise dense branching decode
+        int64_t g1 = 2LL;
+        CHECK_CUDA(cudaMemcpy(d_gen, &g1, sizeof(int64_t), cudaMemcpyHostToDevice));
+        for (int c = 0; c < 2; ++c) {
+            CHECK_DS41(ds41_m4b_gpu_sam_ingest_prefill_graph_sm120(
+                d_ws, m.ws_bytes, nullptr, 0ULL, d_pref64, d_live, d_slot, d_gen, 65536, nullptr
+            ));
+        }
+        run_branching_decode_steps(2LL, 400, 0xABCD1001ULL);
+
+        // Cross 2nd 1M boundary (+ 17 * 65,536 = +1,114,112 -> > 2.24M cumulative tokens!) + branching decode
+        int64_t g2 = 3LL;
+        CHECK_CUDA(cudaMemcpy(d_gen, &g2, sizeof(int64_t), cudaMemcpyHostToDevice));
+        for (int c = 0; c < 17; ++c) {
+            CHECK_DS41(ds41_m4b_gpu_sam_ingest_prefill_graph_sm120(
+                d_ws, m.ws_bytes, nullptr, 0ULL, d_pref64, d_live, d_slot, d_gen, 65536, nullptr
+            ));
+        }
+        run_branching_decode_steps(3LL, 400, 0xABCD2002ULL);
+
+        // Plant a unique 18-token decode chain in Epoch 3 and verify exact post-wraparound SAM recall
+        int64_t pat_c[8] = {121200, 0, 0, 0, 0, 0, 0, 0};
+        int64_t pat_e[8] = {121201, 121202, 121203, 121204, 121205, 0, 0, 0};
+        CHECK_CUDA(cudaMemcpy(d_cand, pat_c, 8 * sizeof(int64_t), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_emit, pat_e, 8 * sizeof(int64_t), cudaMemcpyHostToDevice));
+        CHECK_DS41(ds41_m4b_gpu_sam_ingest_decode_graph_sm120(
+            d_ws, m.ws_bytes, nullptr, 0ULL, d_slot, d_gen, d_cand, d_emit, d_ecnt, 1, 6, nullptr
+        ));
+        int64_t pat_c2[8] = {121206, 0, 0, 0, 0, 0, 0, 0};
+        int64_t pat_e2[8] = {121207, 121208, 121209, 121210, 121211, 0, 0, 0};
+        CHECK_CUDA(cudaMemcpy(d_cand, pat_c2, 8 * sizeof(int64_t), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_emit, pat_e2, 8 * sizeof(int64_t), cudaMemcpyHostToDevice));
+        CHECK_DS41(ds41_m4b_gpu_sam_ingest_decode_graph_sm120(
+            d_ws, m.ws_bytes, nullptr, 0ULL, d_slot, d_gen, d_cand, d_emit, d_ecnt, 1, 6, nullptr
+        ));
+        int64_t pat_c3[8] = {121212, 0, 0, 0, 0, 0, 0, 0};
+        int64_t pat_e3[8] = {121213, 121214, 121215, 121216, 121217, 0, 0, 0};
+        CHECK_CUDA(cudaMemcpy(d_cand, pat_c3, 8 * sizeof(int64_t), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_emit, pat_e3, 8 * sizeof(int64_t), cudaMemcpyHostToDevice));
+        CHECK_DS41(ds41_m4b_gpu_sam_ingest_decode_graph_sm120(
+            d_ws, m.ws_bytes, nullptr, 0ULL, d_slot, d_gen, d_cand, d_emit, d_ecnt, 1, 6, nullptr
+        ));
+        // Now replay prefix [121200..121205] and query next_pending = 121206 -> expect [121207..121214]!
+        CHECK_CUDA(cudaMemcpy(d_cand, pat_c, 8 * sizeof(int64_t), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_emit, pat_e, 8 * sizeof(int64_t), cudaMemcpyHostToDevice));
+        CHECK_DS41(ds41_m4b_gpu_sam_ingest_decode_graph_sm120(
+            d_ws, m.ws_bytes, nullptr, 0ULL, d_slot, d_gen, d_cand, d_emit, d_ecnt, 1, 6, nullptr
+        ));
+        CHECK_CUDA(cudaDeviceSynchronize());
+
+        ds41_m4b_gpu_sam_hit_t h_hit_w{};
+        CHECK_DS41(ds41_m4b_gpu_sam_query_raw_ws(
+            d_ws, m.ws_bytes, 0, 3LL, 121206, nullptr, 0, d_hit, nullptr
+        ));
+        CHECK_CUDA(cudaMemcpy(&h_hit_w, d_hit, sizeof(h_hit_w), cudaMemcpyDeviceToHost));
+        m.wrap_2m_no_stale_cycle_ok = (h_hit_w.matched == 1 && h_hit_w.lcs_len == 7 && h_hit_w.valid_k >= 8);
+        for (int i = 0; i < 8 && m.wrap_2m_no_stale_cycle_ok; ++i) {
+            if (h_hit_w.tokens[i] != 121207 + i) {
+                m.wrap_2m_no_stale_cycle_ok = false;
+            }
+        }
+
+        CHECK_CUDA(cudaFree(d_ecnt));
+        CHECK_CUDA(cudaFree(d_emit));
+        CHECK_CUDA(cudaFree(d_cand));
+        CHECK_CUDA(cudaFree(d_gen));
+        CHECK_CUDA(cudaFree(d_slot));
+        CHECK_CUDA(cudaFree(d_live));
+        CHECK_CUDA(cudaFree(d_pref64));
+    }
+
     CHECK_CUDA(cudaFree(d_bridge));
     CHECK_CUDA(cudaFree(d_hit));
     CHECK_CUDA(cudaFree(d_stream));
@@ -274,15 +394,17 @@ static Test1Metrics run_test1_device_full_1m_sam() {
              m.deep_24tok_defeated_decoy &&
              m.bridge_3tok_graft_ok &&
              m.ambiguous_6gram_rejected &&
+             m.wrap_2m_no_stale_cycle_ok &&
              (m.avg_query_us < 20.0);
 
     std::printf(
         "[TEST 1] Device Full-1M SAM: ws=%.3f MiB (<=82 MiB), 1M ingest=%.2f ms, query=%.2f us, "
-        "deep_24tok=%s (lcs=%d, pos=%d), bridge_3tok=%s, ambig_reject=%s, 16_smt=%s -> %s\n",
+        "deep_24tok=%s (lcs=%d, pos=%d), bridge_3tok=%s, ambig_reject=%s, wrap_2m=%s, 16_smt=%s -> %s\n",
         m.ws_mib, m.ingest_1m_ms, m.avg_query_us,
         m.deep_24tok_defeated_decoy ? "OK" : "FAIL", m.deep_24tok_lcs, m.deep_24tok_pos,
         m.bridge_3tok_graft_ok ? "OK" : "FAIL",
         m.ambiguous_6gram_rejected ? "OK" : "FAIL",
+        m.wrap_2m_no_stale_cycle_ok ? "OK" : "FAIL",
         m.idle_smt_16core_disjoint ? "OK" : "FAIL",
         m.pass ? "PASS" : "FAIL"
     );

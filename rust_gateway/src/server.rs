@@ -702,10 +702,15 @@ async fn handle_chat_completions(
                 let _ = sse_tx.send(Ok(SseEvent::default().data(chunk.to_string())));
             };
 
-            while let Some(msg) = rx.recv().await {
-                if sse_tx.is_closed() {
-                    break;
-                }
+            loop {
+                let msg = tokio::select! {
+                    biased;
+                    _ = sse_tx.closed() => break,
+                    m = rx.recv() => match m {
+                        Some(v) => v,
+                        None => break,
+                    },
+                };
                 match msg {
                     EngineStreamMsg::FirstToken {
                         reused_prompt_tokens,

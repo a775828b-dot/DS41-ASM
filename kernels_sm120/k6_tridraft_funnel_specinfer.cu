@@ -312,13 +312,15 @@ __device__ __forceinline__ int32_t sam_find_edge_dev(
     const GpuSamNode* __restrict__ nodes,
     const uint64_t* __restrict__ edges,
     int32_t state,
-    int32_t tok
+    int32_t tok,
+    uint32_t num_nodes
 ) {
-    if (state < 0 || tok < 0 || tok >= 262143) return -1;
+    if (state < 0 || static_cast<uint32_t>(state) >= num_nodes || tok < 0 || tok >= 262143) return -1;
     const GpuSamNode nd = nodes[state];
     const int32_t e0t = node_e0_tok(nd.e0_pack);
     if (e0t == tok) {
-        return static_cast<int32_t>(node_e0_target(nd.e0_pack));
+        const uint32_t tgt = node_e0_target(nd.e0_pack);
+        return (tgt > 0u && tgt < num_nodes) ? static_cast<int32_t>(tgt) : -1;
     }
     if (e0t == -1 || node_out_degree(nd.len_deg) <= 1u) {
         return -1;
@@ -332,7 +334,8 @@ __device__ __forceinline__ int32_t sam_find_edge_dev(
         const uint64_t entry = edges[(slot + probe) & kGpuSamEdgeMask];
         if (entry == 0ULL) return -1;
         if ((entry & 0xFFFFFFFFFFC00000ULL) == want_hi) {
-            return static_cast<int32_t>(entry & 0x3FFFFFULL);
+            const uint32_t tgt = static_cast<uint32_t>(entry & 0x3FFFFFULL);
+            return (tgt > 0u && tgt < num_nodes) ? static_cast<int32_t>(tgt) : -1;
         }
     }
     return -1;
@@ -419,8 +422,10 @@ __device__ __forceinline__ void sam_extend_token_dev(
     GpuSamViews& v,
     int32_t tok
 ) {
+    const uint32_t max_nodes_lim = (v.hdr->online_ht6_mode != 0u) ? kOnlineSamMaxNodes : kGpuSamMaxNodes;
     uint32_t pos = v.hdr->num_tokens;
-    if (pos >= kGpuSamMaxTokens || v.hdr->num_nodes + 3u >= kGpuSamMaxNodes) {
+    if (pos >= kGpuSamMaxTokens || v.hdr->num_nodes + 3u >= max_nodes_lim) {
+        v.hdr->last_state = 0;
         return;
     }
     v.history[pos] = tok;
@@ -431,8 +436,12 @@ __device__ __forceinline__ void sam_extend_token_dev(
         v.hdr->last_state = 0;
         return;
     }
+    if (v.hdr->last_state < 0 || static_cast<uint32_t>(v.hdr->last_state) >= v.hdr->num_nodes) {
+        v.hdr->last_state = 0;
+    }
 
     const int32_t cur = static_cast<int32_t>(v.hdr->num_nodes++);
+    const uint32_t ucur = static_cast<uint32_t>(cur);
     GpuSamNode cur_nd;
     cur_nd.len_deg    = make_len_deg(node_len(v.nodes[v.hdr->last_state].len_deg) + 1u, 0u);
     cur_nd.link       = 0;
@@ -442,15 +451,24 @@ __device__ __forceinline__ void sam_extend_token_dev(
     v.nodes[cur]      = cur_nd;
 
     int32_t p = v.hdr->last_state;
-    while (p >= 0 && sam_find_edge_dev(v.nodes, v.edges, p, tok) < 0) {
+    uint32_t guard1 = 0u;
+    while (p >= 0 && p < cur && guard1 < max_nodes_lim &&
+           sam_find_edge_dev(v.nodes, v.edges, p, tok, ucur) < 0) {
+        const uint32_t plen = node_len(v.nodes[p].len_deg);
         sam_set_edge_dev(v.nodes, v.edges, v.edge_next, p, tok, cur);
-        p = v.nodes[p].link;
+        const int32_t nxt = v.nodes[p].link;
+        if (nxt >= 0 && (nxt >= cur || (p > 0 && node_len(v.nodes[nxt].len_deg) >= plen))) {
+            p = -1;
+            break;
+        }
+        p = nxt;
+        ++guard1;
     }
 
-    if (p < 0) {
+    const int32_t q = (p >= 0) ? sam_find_edge_dev(v.nodes, v.edges, p, tok, ucur) : -1;
+    if (p < 0 || q <= 0 || q >= cur) {
         v.nodes[cur].link = 0;
     } else {
-        const int32_t q = sam_find_edge_dev(v.nodes, v.edges, p, tok);
         const uint32_t p_len = node_len(v.nodes[p].len_deg);
         const uint32_t q_len = node_len(v.nodes[q].len_deg);
         if (p_len + 1u == q_len) {
@@ -461,16 +479,30 @@ __device__ __forceinline__ void sam_extend_token_dev(
             }
         } else {
             const int32_t clone = static_cast<int32_t>(v.hdr->num_nodes++);
+            const uint32_t uclone = static_cast<uint32_t>(clone);
+            const int32_t q_link = v.nodes[q].link;
+            const int32_t safe_q_link =
+                (q_link >= 0 && q_link < cur && node_len(v.nodes[q_link].len_deg) < p_len + 1u)
+                    ? q_link
+                    : 0;
             v.nodes[clone].len_deg    = make_len_deg(p_len + 1u, 0u);
-            v.nodes[clone].link       = v.nodes[q].link;
+            v.nodes[clone].link       = safe_q_link;
             v.nodes[clone].latest_pos = pos;
             v.nodes[clone].prev_pos   = v.nodes[q].latest_pos;
             v.nodes[clone].e0_pack    = 0ULL;
             sam_clone_edges_dev(v.nodes, v.edges, v.edge_next, q, clone);
 
-            while (p >= 0 && sam_find_edge_dev(v.nodes, v.edges, p, tok) == q) {
+            uint32_t guard2 = 0u;
+            while (p >= 0 && p < clone && guard2 < max_nodes_lim &&
+                   sam_find_edge_dev(v.nodes, v.edges, p, tok, uclone) == q) {
+                const uint32_t plen = node_len(v.nodes[p].len_deg);
                 sam_set_edge_dev(v.nodes, v.edges, v.edge_next, p, tok, clone);
-                p = v.nodes[p].link;
+                const int32_t nxt = v.nodes[p].link;
+                if (nxt >= 0 && (nxt >= clone || (p > 0 && node_len(v.nodes[nxt].len_deg) >= plen))) {
+                    break;
+                }
+                p = nxt;
+                ++guard2;
             }
             v.nodes[q].link   = clone;
             v.nodes[cur].link = clone;
@@ -692,21 +724,33 @@ __global__ void __launch_bounds__(1) k6_gpu_sam_ingest_kernel(
 __device__ __forceinline__ void sam_step_automaton_dev(
     const GpuSamNode* __restrict__ nodes,
     const uint64_t* __restrict__ edges,
+    uint32_t num_nodes,
     int32_t tok,
     int32_t& state,
     int32_t& cur_len
 ) {
-    if (tok < 0) {
+    if (tok < 0 || state < 0 || static_cast<uint32_t>(state) >= num_nodes) {
         state = 0;
         cur_len = 0;
         return;
     }
-    while (state > 0 && sam_find_edge_dev(nodes, edges, state, tok) < 0) {
-        state = nodes[state].link;
-        cur_len = (state >= 0) ? static_cast<int32_t>(node_len(nodes[state].len_deg)) : 0;
+    uint32_t guard = 0u;
+    while (state > 0 && guard < num_nodes &&
+           sam_find_edge_dev(nodes, edges, state, tok, num_nodes) < 0) {
+        const uint32_t prev_len = node_len(nodes[state].len_deg);
+        const int32_t nxt = nodes[state].link;
+        if (nxt < 0 || static_cast<uint32_t>(nxt) >= num_nodes ||
+            (nxt > 0 && node_len(nodes[nxt].len_deg) >= prev_len)) {
+            state = 0;
+            cur_len = 0;
+            return;
+        }
+        state = nxt;
+        cur_len = static_cast<int32_t>(node_len(nodes[state].len_deg));
+        ++guard;
     }
-    const int32_t nxt = sam_find_edge_dev(nodes, edges, state, tok);
-    if (nxt >= 0) {
+    const int32_t nxt = sam_find_edge_dev(nodes, edges, state, tok, num_nodes);
+    if (nxt > 0) {
         state = nxt;
         cur_len += 1;
     } else {
@@ -728,10 +772,13 @@ __device__ __forceinline__ bool sam_resolve_historical_anchor_dev(
     int32_t& out_lcs_len,
     float& out_uniqueness
 ) {
+    const uint32_t num_nodes = v.hdr->num_nodes;
     int32_t u = state;
     int32_t l = matched_len;
-    while (u > 0 && l >= min_ngram) {
+    uint32_t guard = 0u;
+    while (u > 0 && static_cast<uint32_t>(u) < num_nodes && l >= min_ngram && guard < num_nodes) {
         const GpuSamNode nd = v.nodes[u];
+        const uint32_t cur_nd_len = node_len(nd.len_deg);
         uint32_t cand_pos = 0xFFFFFFFFu;
         if (nd.latest_pos < max_valid_endpos && nd.latest_pos + 1u < v.hdr->num_tokens &&
             v.history[nd.latest_pos + 1u] >= 0) {
@@ -756,8 +803,13 @@ __device__ __forceinline__ bool sam_resolve_historical_anchor_dev(
             }
             return false;
         }
-        u = nd.link;
-        l = (u > 0) ? static_cast<int32_t>(node_len(v.nodes[u].len_deg)) : 0;
+        const int32_t nxt = nd.link;
+        if (nxt <= 0 || static_cast<uint32_t>(nxt) >= num_nodes) break;
+        const uint32_t nxt_len = node_len(v.nodes[nxt].len_deg);
+        if (nxt_len >= cur_nd_len) break;
+        u = nxt;
+        l = static_cast<int32_t>(nxt_len);
+        ++guard;
     }
     return false;
 }
@@ -794,7 +846,10 @@ __device__ __forceinline__ void sam_query_core_smem_dev(
     // v.history[0 .. total_toks - 1]. If next_pending WAS already ingested as the final token
     // (e.g. v.history[total_toks - 1] == next_pending && Caller queries post-ingest), check both:
     // standard pre-commit convention is history[0..total_toks-1] = committed prefix BEFORE next_pending!
-    int32_t pre_state = v.hdr->last_state;
+    const uint32_t num_nodes = v.hdr->num_nodes;
+    int32_t pre_state = (v.hdr->last_state >= 0 && static_cast<uint32_t>(v.hdr->last_state) < num_nodes)
+        ? v.hdr->last_state
+        : 0;
     int32_t pre_len   = static_cast<int32_t>(node_len(v.nodes[pre_state].len_deg));
 
     // Save pre-pending anchor (for 1..3-token edit-bridge Case B when next_pending or bridge[0] is the edited identifier!)
@@ -809,7 +864,7 @@ __device__ __forceinline__ void sam_query_core_smem_dev(
     // Step automaton by next_pending:
     int32_t st0 = pre_state;
     int32_t ln0 = pre_len;
-    sam_step_automaton_dev(v.nodes, v.edges, next_pending, st0, ln0);
+    sam_step_automaton_dev(v.nodes, v.edges, num_nodes, next_pending, st0, ln0);
 
     uint32_t anchor0 = 0xFFFFFFFFu;
     int32_t  lcs0    = 0;
@@ -831,7 +886,7 @@ __device__ __forceinline__ void sam_query_core_smem_dev(
                 if (deg >= 3u) break;
             }
             out_hit->tokens[k++] = ctok;
-            sam_step_automaton_dev(v.nodes, v.edges, ctok, walk_st, walk_ln);
+            sam_step_automaton_dev(v.nodes, v.edges, num_nodes, ctok, walk_st, walk_ln);
         }
         if (k > 0) {
             out_hit->matched          = 1;
@@ -868,7 +923,7 @@ __device__ __forceinline__ void sam_query_core_smem_dev(
     int32_t stb = st0;
     int32_t lnb = ln0;
     for (int32_t b = 0; b < nb; ++b) {
-        sam_step_automaton_dev(v.nodes, v.edges, s_bridge_toks[b], stb, lnb);
+        sam_step_automaton_dev(v.nodes, v.edges, num_nodes, s_bridge_toks[b], stb, lnb);
         uint32_t anchor_b = 0xFFFFFFFFu;
         int32_t  lcs_b    = 0;
         float    uniq_b   = 0.0f;
@@ -1370,27 +1425,31 @@ __global__ void __launch_bounds__(256) k6_gpu_sam_prefill_reserve_and_mirror_ker
                 v.hdr->pending_clear_ht6 = 1u;
             }
 
+            const uint32_t max_nodes_lim = (v.hdr->online_ht6_mode != 0u) ? kOnlineSamMaxNodes : kGpuSamMaxNodes;
+            const bool need_wrap_reset =
+                (v.hdr->num_tokens + static_cast<uint32_t>(live) + 2u > kGpuSamMaxTokens) ||
+                (v.hdr->num_nodes + 1024u >= max_nodes_lim);
+
             if (v.hdr->slot_gen[uslot] != gen) {
                 // Multi-turn & cached-prefix retention: keep existing Full-1M history with a -1 sentinel
-                // unless appending `live` would exceed 1,048,576 tokens!
-                if (v.hdr->num_tokens > 0u &&
-                    v.hdr->num_tokens + static_cast<uint32_t>(live) + 2u <= kGpuSamMaxTokens) {
-                    v.history[v.hdr->num_tokens] = -1;
-                    v.hdr->num_tokens += 1u;
-                    v.hdr->last_state = 0;
-                } else if (v.hdr->num_tokens + static_cast<uint32_t>(live) + 2u > kGpuSamMaxTokens) {
+                // unless appending `live` would exceed 1,048,576 tokens or exhaust SAM nodes!
+                if (need_wrap_reset) {
                     v.hdr->num_tokens = 0u;
                     v.hdr->num_nodes  = 1u;
                     v.hdr->last_state = 0;
                     v.nodes[0] = GpuSamNode{0u, -1, 0xFFFFFFFFu, 0xFFFFFFFFu, 0ULL};
                     s_clear_ht6 = 1;
                     v.hdr->pending_clear_ht6 = 1u;
+                } else if (v.hdr->num_tokens > 0u) {
+                    v.history[v.hdr->num_tokens] = -1;
+                    v.hdr->num_tokens += 1u;
+                    v.hdr->last_state = 0;
                 }
                 v.hdr->slot_gen[uslot]      = gen;
                 v.hdr->slot_last_tok[uslot] = -1;
                 v.hdr->slot_prev_tok[uslot] = -1;
                 v.hdr->slot_tail_len[uslot] = 0;
-            } else if (v.hdr->num_tokens + static_cast<uint32_t>(live) > kGpuSamMaxTokens) {
+            } else if (need_wrap_reset) {
                 v.hdr->num_tokens = 0u;
                 v.hdr->num_nodes  = 1u;
                 v.hdr->last_state = 0;
@@ -1490,6 +1549,18 @@ __global__ void __launch_bounds__(256) k6_gpu_sam_clear_online_ht6_kernel(
     const uint32_t stride = gridDim.x * blockDim.x;
     for (uint32_t idx = tid; idx < kOnlineHt6Buckets; idx += stride) {
         ht6_v4[idx] = z4;
+    }
+    // Zero overflow transition hash table (`v.edges`, 16 MiB) and per-state overflow chain (`v.edge_next`, 8 MiB)
+    // whenever SAM wraps at 1M tokens so new SAM state IDs never alias stale transitions from prior epochs!
+    uint4* edges_v4 = reinterpret_cast<uint4*>(v.edges);
+    const uint32_t edge_vec4_n = kGpuSamEdgeSlots >> 1;
+    for (uint32_t idx = tid; idx < edge_vec4_n; idx += stride) {
+        edges_v4[idx] = z4;
+    }
+    uint4* next_v4 = reinterpret_cast<uint4*>(v.edge_next);
+    const uint32_t next_vec4_n = kGpuSamEdgeSlots >> 2;
+    for (uint32_t idx = tid; idx < next_vec4_n; idx += stride) {
+        next_v4[idx] = z4;
     }
 }
 
@@ -1674,6 +1745,8 @@ __global__ void __launch_bounds__(32) k6_gpu_sam_decode_graph_kernel(
                         bkt[3] = pos + 1u;
                     }
                 }
+            } else {
+                v.hdr->last_state = 0;
             }
 
             if (prev1 >= 0) {
