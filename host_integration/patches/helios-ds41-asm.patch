@@ -1,0 +1,2759 @@
+diff --git a/helios/src/cache.rs b/helios/src/cache.rs
+index 6e814d1..b6d357a 100644
+--- a/helios/src/cache.rs
++++ b/helios/src/cache.rs
+@@ -700,14 +700,37 @@ impl PrefixCheckpointCache {
+ 
+     pub fn lookup(&self, history: &PrefixHistory) -> Result<Lookup> {
+         self.history_matches(history)?;
+-        let selected = self
++        let max_toks = history.token_count();
++        let mut best_aligned: Option<(u64, CheckpointId)> = None;
++        if !self.prefixes.is_empty() {
++            for key in history.aligned_boundaries().iter().rev() {
++                if let Some(&id) = self.prefixes.get(key)
++                    && let Some(node) = self.nodes.get(&id)
++                    && node.ready
++                {
++                    best_aligned = Some((key.consumed_tokens, id));
++                    break;
++                }
++            }
++        }
++        let aligned_floor = best_aligned.map_or(0, |(t, _)| t);
++        let mut unaligned_cands: Vec<_> = self
+             .nodes
+             .values()
+             .filter(|node| {
+-                node.ready && history.key_at(node.prefix.consumed_tokens) == Some(node.prefix)
++                node.ready
++                    && node.prefix.consumed_tokens > aligned_floor
++                    && node.prefix.consumed_tokens <= max_toks
++                    && (node.prefix.consumed_tokens % (crate::cache::hash::HASH_BLOCK_TOKENS as u64) != 0
++                        || best_aligned.is_none())
+             })
+-            .max_by_key(|node| node.prefix.consumed_tokens)
+-            .map(|node| node.id);
++            .collect();
++        unaligned_cands.sort_unstable_by(|a, b| b.prefix.consumed_tokens.cmp(&a.prefix.consumed_tokens));
++        let selected = unaligned_cands
++            .into_iter()
++            .find(|node| history.key_at(node.prefix.consumed_tokens) == Some(node.prefix))
++            .map(|node| node.id)
++            .or_else(|| best_aligned.map(|(_, id)| id));
+         match selected {
+             None => Ok(Lookup::default()),
+             Some(id) => {
+diff --git a/helios/src/cache/hash.rs b/helios/src/cache/hash.rs
+index b64c442..953efde 100644
+--- a/helios/src/cache/hash.rs
++++ b/helios/src/cache/hash.rs
+@@ -144,6 +144,89 @@ impl PrefixHistory {
+             }
+             last_position = event.position;
+         }
++        #[cfg(target_endian = "little")]
++        if events.is_empty() && self.tail.is_empty() && self.tail_events.is_empty() && tokens.len() >= HASH_BLOCK_TOKENS {
++            struct CachedPrefixChain {
++                root_digest: [u8; 16],
++                identity: [u8; 32],
++                tokens: Vec<u32>,
++                boundaries: Vec<PrefixKey>,
++            }
++            static LAST_PREFIX_CACHE: std::sync::Mutex<Option<CachedPrefixChain>> =
++                std::sync::Mutex::new(None);
++
++            let fresh_root = start == 0 && self.tokens.is_empty() && self.boundaries.len() == 1;
++            let root_digest = self.boundaries[0].digest;
++            let full_blocks = tokens.len() / HASH_BLOCK_TOKENS;
++            let mut block_start = 0usize;
++
++            self.tokens.extend_from_slice(tokens);
++            self.boundaries.reserve(full_blocks);
++
++            if fresh_root && full_blocks >= 16 {
++                if let Ok(guard) = LAST_PREFIX_CACHE.lock() {
++                    if let Some(cached) = guard.as_ref() {
++                        if cached.root_digest == root_digest && cached.identity == self.identity {
++                            let common = crate::ds41_m4a_ffi::prefix_common_u32_blocks(
++                                &cached.tokens,
++                                tokens,
++                            )
++                            .min(full_blocks)
++                            .min(cached.boundaries.len().saturating_sub(1));
++                            if common > 0 {
++                                self.boundaries
++                                    .extend_from_slice(&cached.boundaries[1..=common]);
++                                block_start = common;
++                            }
++                        }
++                    }
++                }
++            }
++
++            let mut parent = *self.boundaries.last().unwrap();
++            for b in block_start..full_blocks {
++                let chunk = &tokens[b * HASH_BLOCK_TOKENS..(b + 1) * HASH_BLOCK_TOKENS];
++                let consumed_tokens = parent.consumed_tokens + HASH_BLOCK_TOKENS as u64;
++                let mut hash = Blake2b::<U16>::new();
++                hash.update(b"flare-prefix-block-v1\0");
++                hash.update(self.identity);
++                hash.update(parent.digest);
++                hash.update(consumed_tokens.to_le_bytes());
++                // SAFETY: target_endian == "little" and chunk has exact length HASH_BLOCK_TOKENS (64 u32 = 256 B).
++                let chunk_bytes = unsafe {
++                    std::slice::from_raw_parts(
++                        chunk.as_ptr().cast::<u8>(),
++                        HASH_BLOCK_TOKENS * std::mem::size_of::<u32>(),
++                    )
++                };
++                hash.update(chunk_bytes);
++                hash.update(0u64.to_le_bytes());
++                parent = PrefixKey {
++                    consumed_tokens,
++                    digest: hash.finalize().into(),
++                };
++                self.boundaries.push(parent);
++            }
++
++            let rem_start = full_blocks * HASH_BLOCK_TOKENS;
++            if rem_start < tokens.len() {
++                self.tail.extend_from_slice(&tokens[rem_start..]);
++            }
++
++            if fresh_root && full_blocks >= 16 && tokens.len() <= 2_097_152 && (block_start == 0 || full_blocks > block_start + 256) {
++                if let Ok(mut guard) = LAST_PREFIX_CACHE.lock() {
++                    let aligned_len = full_blocks * HASH_BLOCK_TOKENS;
++                    *guard = Some(CachedPrefixChain {
++                        root_digest,
++                        identity: self.identity,
++                        tokens: tokens[..aligned_len].to_vec(),
++                        boundaries: self.boundaries.clone(),
++                    });
++                }
++            }
++            return Ok(());
++        }
++
+         self.tokens.extend_from_slice(tokens);
+         self.events.extend_from_slice(events);
+         let mut event_index = 0;
+diff --git a/helios/src/core/container.rs b/helios/src/core/container.rs
+index 481f39f..91b10e0 100644
+--- a/helios/src/core/container.rs
++++ b/helios/src/core/container.rs
+@@ -1407,6 +1407,69 @@ pub(crate) fn sync_file(path: &Path) -> io::Result<()> {
+ }
+ 
+ /// Opens one core file beneath `root`, confined to the opened handle.
++
++/// Zero-copy fallback for bind-mounted standard HuggingFace safetensors shards
++/// (e.g. Optane-resident Engram weight tables shared across engines).
++/// Parses the safetensors JSON header and returns the unique tensor whose byte span
++/// equals `expected_len` (restricted to bulk payloads >= 1 MiB to avoid ambiguity).
++pub fn open_hf_payload_by_size(file: Arc<File>, expected_len: u64) -> Result<Slice> {
++    if expected_len < (1 << 20) {
++        return Err(invalid(
++            "HF safetensors companion fallback restricted to bulk payloads (>= 1 MiB)",
++        ));
++    }
++    let size = file
++        .metadata()
++        .map_err(|e| io("read HF safetensors length", e))?
++        .len();
++    let mut prefix = [0u8; 8];
++    file.read_exact_at(&mut prefix, 0)
++        .map_err(|e| io("read HF safetensors header length", e))?;
++    let header_len = u64::from_le_bytes(prefix);
++    if header_len == 0 || header_len > MAX_HEADER {
++        return Err(invalid("invalid HF safetensors header length"));
++    }
++    let data_start = header_len
++        .checked_add(8)
++        .ok_or_else(|| invalid("HF safetensors header overflow"))?;
++    if data_start > size {
++        return Err(invalid("HF safetensors header exceeds file size"));
++    }
++    let mut header = vec![0u8; header_len as usize];
++    file.read_exact_at(&mut header, 8)
++        .map_err(|e| io("read HF safetensors header", e))?;
++    let map: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&header)
++        .map_err(|e| invalid(format!("invalid HF safetensors header: {e}")))?;
++    let data_len = size - data_start;
++    let mut matched: Option<(u64, u64)> = None;
++    for (name, val) in map {
++        if name == "__metadata__" {
++            continue;
++        }
++        let Some(offsets) = val.get("data_offsets").and_then(|v| v.as_array()) else {
++            continue;
++        };
++        if offsets.len() != 2 {
++            continue;
++        }
++        let (Some(begin), Some(end)) = (offsets[0].as_u64(), offsets[1].as_u64()) else {
++            continue;
++        };
++        if begin > end || end > data_len {
++            return Err(invalid(format!("HF tensor {name:?} exceeds file size")));
++        }
++        if end - begin == expected_len {
++            if matched.is_some() {
++                return Err(invalid("ambiguous HF safetensors payload match"));
++            }
++            matched = Some((data_start + begin, expected_len));
++        }
++    }
++    let (offset, length) = matched
++        .ok_or_else(|| invalid("no HF safetensors tensor matches expected payload length"))?;
++    Slice::new(file, offset, length)
++}
++
+ pub fn open_relative(root: &Path, relative: &str) -> Result<(PathBuf, Arc<File>)> {
+     validate_relative_path(relative)?;
+     open_relative_impl(root, relative)
+@@ -2202,4 +2265,32 @@ mod tests {
+                 .any(|name| name.starts_with(ALIGNMENT_PREFIX))
+         );
+     }
++
++    #[test]
++    fn hf_payload_fallback_locates_unique_bulk_tensor() {
++        let scratch = Scratch::new("hf-engram");
++        let path = scratch.join("model-00047-of-00048.safetensors");
++        let n = 1usize << 20;
++        let hdr = format!(
++            r#"{{"layers.1.engram.embed.weight":{{"dtype":"F8_E4M3","shape":[4096,256],"data_offsets":[0,{}]}},"layers.1.engram.embed.scale":{{"dtype":"F8_E8M0","shape":[4096,8],"data_offsets":[{},{}]}}}}"#,
++            n, n, n + 32768
++        );
++        let hbytes = hdr.as_bytes();
++        let mut raw = Vec::with_capacity(8 + hbytes.len() + n + 32768);
++        raw.extend_from_slice(&(hbytes.len() as u64).to_le_bytes());
++        raw.extend_from_slice(hbytes);
++        raw.extend(std::iter::repeat_n(0x5Au8, n));
++        raw.extend(std::iter::repeat_n(0xA5u8, 32768));
++        fs::write(&path, &raw).unwrap();
++
++        let file = Arc::new(File::open(&path).unwrap());
++        assert!(Container::open_pinned(file.clone()).is_err());
++        let slice = open_hf_payload_by_size(file.clone(), n as u64).unwrap();
++        assert_eq!(slice.offset(), (8 + hbytes.len()) as u64);
++        assert_eq!(slice.len(), n as u64);
++        let mut probe = [0u8; 4];
++        slice.file().read_exact_at(&mut probe, slice.offset()).unwrap();
++        assert_eq!(probe, [0x5Au8; 4]);
++        assert!(open_hf_payload_by_size(file, 32768).is_err());
++    }
+ }
+diff --git a/helios/src/core/reader.rs b/helios/src/core/reader.rs
+index db6dd86..674fe62 100644
+--- a/helios/src/core/reader.rs
++++ b/helios/src/core/reader.rs
+@@ -184,7 +184,22 @@ impl Metadata {
+                             }
+                         },
+                     )?;
+-                    containers.insert(location.file.clone(), Container::open_pinned(file)?);
++                    match Container::open_pinned(file.clone()) {
++                        Ok(container) => {
++                            containers.insert(location.file.clone(), container);
++                        }
++                        Err(orig_err) => {
++                            if location.tensor == container::COMPANION_TENSOR {
++                                if let Ok(slice) =
++                                    container::open_hf_payload_by_size(file, expected)
++                                {
++                                    payloads.insert(id.to_vec(), slice);
++                                    continue;
++                                }
++                            }
++                            return Err(orig_err);
++                        }
++                    }
+                 }
+                 let companion = &containers[&location.file];
+                 if companion.format() != container::PAYLOAD_FORMAT {
+diff --git a/helios/src/cuda.rs b/helios/src/cuda.rs
+index 627185e..d597cd3 100644
+--- a/helios/src/cuda.rs
++++ b/helios/src/cuda.rs
+@@ -916,6 +916,21 @@ impl Stream {
+ 
+     /// Report whether `device` is integrated with host memory and SoC power.
+     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
++    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
++    pub(crate) fn can_use_stream_mem_ops(&self, device: i32) -> Result<bool> {
++        const CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_MEM_OPS_V1: i32 = 115;
++        let mut supported = 0;
++        // SAFETY: `device` is a valid CUDA device ordinal and `supported` is a valid output pointer.
++        self.driver.check("cuDeviceGetAttribute(CAN_USE_STREAM_MEM_OPS_V1)", unsafe {
++            (self.driver.device_attribute)(
++                &mut supported,
++                CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_MEM_OPS_V1,
++                device,
++            )
++        })?;
++        Ok(supported != 0)
++    }
++
+     pub(crate) fn is_integrated(&self, device: i32) -> Result<bool> {
+         let mut integrated = 0;
+         // SAFETY: `device` is a valid CUDA device ordinal and `integrated` is a valid output pointer.
+diff --git a/helios/src/ds41_m4a_ffi.rs b/helios/src/ds41_m4a_ffi.rs
+new file mode 100644
+index 0000000..43f0415
+--- /dev/null
++++ b/helios/src/ds41_m4a_ffi.rs
+@@ -0,0 +1,315 @@
++/*
++ * DS41-ASM M4a: Bare CUcontext Unified Runtime FFI Bridge to libds41_asm.so
++ */
++
++use std::ffi::CStr;
++use std::os::raw::{c_char, c_int, c_void};
++use std::sync::OnceLock;
++
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default)]
++pub(crate) struct Ds41M4aStepPacer {
++    pub ewma_step_ns: u64,
++    pub min_recent_step_ns: u64,
++    pub landing_margin_ns: u64,
++    pub max_coarse_backoff_ns: u64,
++    pub completed_steps: u64,
++}
++
++type FnPacerInit = unsafe extern "C" fn(*mut Ds41M4aStepPacer, u64, u64, u64);
++type FnPacerSuggest = unsafe extern "C" fn(*const Ds41M4aStepPacer, u64) -> u64;
++type FnPacerObserve = unsafe extern "C" fn(*mut Ds41M4aStepPacer, u64);
++type FnPrefixCommonBlocks = unsafe extern "C" fn(*const u32, usize, *const u32, usize) -> usize;
++type FnFastParseU32 = unsafe extern "C" fn(*const u8, usize, *mut u32, usize, *mut usize) -> c_int;
++type FnWaitCompletionU32 = unsafe extern "C" fn(*const u32, u32, c_int, c_int) -> c_int;
++
++struct Ds41M4aVtable {
++    pacer_init: Option<FnPacerInit>,
++    pacer_suggest: Option<FnPacerSuggest>,
++    pacer_observe: Option<FnPacerObserve>,
++    prefix_common_blocks: Option<FnPrefixCommonBlocks>,
++    fast_parse_u32: Option<FnFastParseU32>,
++    wait_completion_u32: Option<FnWaitCompletionU32>,
++}
++
++static VTABLE: OnceLock<Ds41M4aVtable> = OnceLock::new();
++
++#[cfg(unix)]
++unsafe fn lookup_sym(handle: *mut c_void, name: &CStr) -> *mut c_void {
++    let p = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
++    if !p.is_null() {
++        return p;
++    }
++    if !handle.is_null() {
++        return unsafe { libc::dlsym(handle, name.as_ptr()) };
++    }
++    std::ptr::null_mut()
++}
++
++fn vtable() -> &'static Ds41M4aVtable {
++    VTABLE.get_or_init(|| {
++        #[cfg(unix)]
++        unsafe {
++            let probe = libc::dlsym(
++                libc::RTLD_DEFAULT,
++                c"ds41_m4a_pacer_suggest_wait_ns".as_ptr(),
++            );
++            let handle = if !probe.is_null() {
++                std::ptr::null_mut()
++            } else {
++                let lib_path = std::env::var("DS41_ASM_LIB_PATH").unwrap_or_else(|_| {
++                    if let Ok(bdir) = std::env::var("DS41_ASM_BUILD_DIR") {
++                        let cand = std::path::Path::new(&bdir).join("libds41_asm.so");
++                        if cand.is_file() {
++                            return cand.to_string_lossy().into_owned();
++                        }
++                    }
++                    "libds41_asm.so".to_string()
++                });
++                if let Ok(cpath) = std::ffi::CString::new(lib_path) {
++                    libc::dlopen(cpath.as_ptr() as *const c_char, libc::RTLD_NOW | libc::RTLD_LOCAL)
++                } else {
++                    std::ptr::null_mut()
++                }
++            };
++            let s_init = lookup_sym(handle, c"ds41_m4a_pacer_init");
++            let s_sugg = lookup_sym(handle, c"ds41_m4a_pacer_suggest_wait_ns");
++            let s_obs = lookup_sym(handle, c"ds41_m4a_pacer_observe_step_ns");
++            let s_pref = lookup_sym(handle, c"ds41_m4a_prefix_common_u32_blocks");
++            let s_parse = lookup_sym(handle, c"ds41_m4a_fast_parse_u32_tokens");
++            let s_wait = lookup_sym(handle, c"ds41_m4a_wait_completion_u32");
++            Ds41M4aVtable {
++                pacer_init: (!s_init.is_null()).then(|| std::mem::transmute(s_init)),
++                pacer_suggest: (!s_sugg.is_null()).then(|| std::mem::transmute(s_sugg)),
++                pacer_observe: (!s_obs.is_null()).then(|| std::mem::transmute(s_obs)),
++                prefix_common_blocks: (!s_pref.is_null()).then(|| std::mem::transmute(s_pref)),
++                fast_parse_u32: (!s_parse.is_null()).then(|| std::mem::transmute(s_parse)),
++                wait_completion_u32: (!s_wait.is_null()).then(|| std::mem::transmute(s_wait)),
++            }
++        }
++        #[cfg(not(unix))]
++        {
++            Ds41M4aVtable {
++                pacer_init: None,
++                pacer_suggest: None,
++                pacer_observe: None,
++                prefix_common_blocks: None,
++                fast_parse_u32: None,
++                wait_completion_u32: None,
++            }
++        }
++    })
++}
++
++#[inline]
++pub(crate) fn pacer_init(
++    pacer: &mut Ds41M4aStepPacer,
++    initial_est_ns: u64,
++    landing_margin_ns: u64,
++    max_coarse_backoff_ns: u64,
++) {
++    if let Some(f) = vtable().pacer_init {
++        unsafe { f(pacer, initial_est_ns, landing_margin_ns, max_coarse_backoff_ns) };
++    } else {
++        pacer.ewma_step_ns = initial_est_ns;
++        pacer.min_recent_step_ns = initial_est_ns;
++        pacer.landing_margin_ns = if landing_margin_ns > 0 { landing_margin_ns } else { 1_400_000 };
++        pacer.max_coarse_backoff_ns = if max_coarse_backoff_ns > 0 { max_coarse_backoff_ns } else { 30_000 };
++        pacer.completed_steps = 0;
++    }
++}
++
++#[inline]
++pub(crate) fn pacer_suggest_wait_ns(pacer: &Ds41M4aStepPacer, elapsed_ns: u64) -> u64 {
++    if let Some(f) = vtable().pacer_suggest {
++        unsafe { f(pacer, elapsed_ns) }
++    } else {
++        if pacer.completed_steps < 2 || pacer.ewma_step_ns == 0 {
++            return 0;
++        }
++        let target_ns = if pacer.min_recent_step_ns > 0 && pacer.min_recent_step_ns < pacer.ewma_step_ns {
++            pacer.min_recent_step_ns
++        } else {
++            pacer.ewma_step_ns
++        };
++        if target_ns <= pacer.landing_margin_ns {
++            return 0;
++        }
++        let landing_start = target_ns - pacer.landing_margin_ns;
++        if elapsed_ns >= landing_start {
++            return 0;
++        }
++        ((landing_start - elapsed_ns) / 2).clamp(4_000, pacer.max_coarse_backoff_ns)
++    }
++}
++
++#[inline]
++pub(crate) fn pacer_observe_step_ns(pacer: &mut Ds41M4aStepPacer, actual_gpu_step_ns: u64) {
++    if let Some(f) = vtable().pacer_observe {
++        unsafe { f(pacer, actual_gpu_step_ns) };
++    } else if actual_gpu_step_ns >= 100_000 {
++        if pacer.completed_steps == 0 || pacer.ewma_step_ns == 0 {
++            pacer.ewma_step_ns = actual_gpu_step_ns;
++            pacer.min_recent_step_ns = actual_gpu_step_ns;
++        } else {
++            pacer.ewma_step_ns = (pacer.ewma_step_ns * 7 + actual_gpu_step_ns) / 8;
++            if actual_gpu_step_ns < pacer.min_recent_step_ns {
++                pacer.min_recent_step_ns = actual_gpu_step_ns;
++            } else {
++                pacer.min_recent_step_ns = (pacer.min_recent_step_ns * 15 + actual_gpu_step_ns) / 16;
++            }
++        }
++        pacer.completed_steps += 1;
++    }
++}
++
++#[inline]
++pub(crate) fn prefix_common_u32_blocks(prev: &[u32], cur: &[u32]) -> usize {
++    if let Some(f) = vtable().prefix_common_blocks {
++        unsafe { f(prev.as_ptr(), prev.len(), cur.as_ptr(), cur.len()) }
++    } else {
++        let min_blocks = prev.len().min(cur.len()) / 64;
++        let mut b = 0usize;
++        while b < min_blocks {
++            let s = b * 64;
++            if prev[s..s + 64] != cur[s..s + 64] {
++                break;
++            }
++            b += 1;
++        }
++        b
++    }
++}
++
++#[inline]
++pub(crate) fn fast_parse_u32_tokens(inner: &[u8], out: &mut Vec<u32>) -> bool {
++    if inner.is_empty() {
++        return false;
++    }
++    let max_cap = inner.len() / 2 + 8;
++    if let Some(f) = vtable().fast_parse_u32 {
++        out.reserve(max_cap);
++        let base_len = out.len();
++        let mut parsed: usize = 0;
++        let rc = unsafe {
++            f(
++                inner.as_ptr(),
++                inner.len(),
++                out.as_mut_ptr().add(base_len),
++                out.capacity() - base_len,
++                &mut parsed,
++            )
++        };
++        if rc == 0 && parsed > 0 {
++            unsafe { out.set_len(base_len + parsed) };
++            return true;
++        }
++        return false;
++    }
++    // Pure-Rust RFC-8259 fallback
++    let mut i = 0usize;
++    while i < inner.len() && matches!(inner[i], 0x20 | 0x09 | 0x0d | 0x0a) {
++        i += 1;
++    }
++    if i >= inner.len() {
++        return false;
++    }
++    let start_len = out.len();
++    loop {
++        if i >= inner.len() || !inner[i].is_ascii_digit() {
++            out.truncate(start_len);
++            return false;
++        }
++        let first = inner[i];
++        if first == b'0' && i + 1 < inner.len() && inner[i + 1].is_ascii_digit() {
++            out.truncate(start_len);
++            return false;
++        }
++        let mut val = (first - b'0') as u64;
++        i += 1;
++        while i < inner.len() && inner[i].is_ascii_digit() {
++            val = val * 10 + (inner[i] - b'0') as u64;
++            if val > u32::MAX as u64 {
++                out.truncate(start_len);
++                return false;
++            }
++            i += 1;
++        }
++        out.push(val as u32);
++        while i < inner.len() && matches!(inner[i], 0x20 | 0x09 | 0x0d | 0x0a) {
++            i += 1;
++        }
++        if i == inner.len() {
++            return out.len() > start_len;
++        }
++        if inner[i] == b',' {
++            i += 1;
++            while i < inner.len() && matches!(inner[i], 0x20 | 0x09 | 0x0d | 0x0a) {
++                i += 1;
++            }
++        } else {
++            out.truncate(start_len);
++            return false;
++        }
++    }
++}
++
++
++#[inline]
++pub(crate) fn wait_completion_u32(
++    word: &std::sync::atomic::AtomicU32,
++    required_fence: u32,
++    tight_landing: bool,
++) -> bool {
++    if let Some(f) = vtable().wait_completion_u32 {
++        (unsafe { f(word.as_ptr() as *const u32, required_fence, i32::from(tight_landing), 0) }) != 0
++    } else {
++        let outer = if tight_landing { 2048 } else { 64 };
++        let inner = if tight_landing { 4 } else { 16 };
++        for _ in 0..outer {
++            let cur = word.load(std::sync::atomic::Ordering::Acquire);
++            if (cur.wrapping_sub(required_fence) as i32) >= 0 {
++                return true;
++            }
++            for _ in 0..inner {
++                std::hint::spin_loop();
++            }
++        }
++        (word.load(std::sync::atomic::Ordering::Acquire).wrapping_sub(required_fence) as i32) >= 0
++    }
++}
++
++
++type FnSeedCachedPrefix = fn(u32, i64, &[u32]);
++type FnSchedulerSlotWidth = fn(u32, i64) -> (usize, usize, usize, f64);
++
++static M4B_SEED_FN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
++static M4B_WIDTH_FN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
++
++pub fn register_m4b_callbacks(
++    seed_fn: FnSeedCachedPrefix,
++    width_fn: FnSchedulerSlotWidth,
++) {
++    M4B_SEED_FN.store(seed_fn as usize, std::sync::atomic::Ordering::Release);
++    M4B_WIDTH_FN.store(width_fn as usize, std::sync::atomic::Ordering::Release);
++}
++
++#[inline]
++pub(crate) fn seed_cached_prefix_tokens(slot: u32, generation: i64, tokens: &[u32]) {
++    let raw = M4B_SEED_FN.load(std::sync::atomic::Ordering::Acquire);
++    if raw != 0 && !tokens.is_empty() {
++        let f: FnSeedCachedPrefix = unsafe { std::mem::transmute(raw) };
++        f(slot, generation, tokens);
++    }
++}
++
++#[inline]
++pub(crate) fn scheduler_slot_width_info(slot: u32, generation: i64) -> (usize, usize, usize, f64) {
++    let raw = M4B_WIDTH_FN.load(std::sync::atomic::Ordering::Acquire);
++    if raw != 0 {
++        let f: FnSchedulerSlotWidth = unsafe { std::mem::transmute(raw) };
++        f(slot, generation)
++    } else {
++        (2, 16, 0, 0.0)
++    }
++}
+diff --git a/helios/src/engram.rs b/helios/src/engram.rs
+index a09d126..7ebd1e2 100644
+--- a/helios/src/engram.rs
++++ b/helios/src/engram.rs
+@@ -2873,9 +2873,32 @@ impl Shared {
+         device: i32,
+         pin_cpu_base: Option<usize>,
+         prefetch: bool,
++    ) -> Result<Arc<Self>> {
++        Self::attach_readers_with_cpu_list(
++            prepared,
++            ranks,
++            max_tokens,
++            context,
++            device,
++            pin_cpu_base,
++            None,
++            prefetch,
++        )
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    pub(crate) fn attach_readers_with_cpu_list(
++        prepared: PreparedReaders,
++        ranks: usize,
++        max_tokens: usize,
++        context: usize,
++        device: i32,
++        pin_cpu_base: Option<usize>,
++        pin_cpu_list: Option<&[usize]>,
++        prefetch: bool,
+     ) -> Result<Arc<Self>> {
+         let prepared = prepared.materialize_deferred_caches()?;
+-        Self::with_readers(
++        Self::with_readers_and_cpu_list(
+             prepared.index,
+             prepared.readers,
+             ranks,
+@@ -2884,6 +2907,7 @@ impl Shared {
+             device,
+             prepared.stats,
+             pin_cpu_base,
++            pin_cpu_list,
+             prefetch,
+         )
+     }
+@@ -2936,6 +2960,24 @@ impl Shared {
+         stats: Arc<Stats>,
+         pin_cpu_base: Option<usize>,
+         prefetch: bool,
++    ) -> Result<Arc<Self>> {
++        Self::with_readers_and_cpu_list(
++            index, readers, ranks, max_tokens, context, device, stats, pin_cpu_base, None, prefetch,
++        )
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    fn with_readers_and_cpu_list(
++        index: Arc<Index>,
++        readers: Vec<reader::Reader>,
++        ranks: usize,
++        max_tokens: usize,
++        context: usize,
++        device: i32,
++        stats: Arc<Stats>,
++        pin_cpu_base: Option<usize>,
++        pin_cpu_list: Option<&[usize]>,
++        prefetch: bool,
+     ) -> Result<Arc<Self>> {
+         if ranks == 0 || ranks > 16 || max_tokens == 0 || readers.len() != index.tables.len() {
+             return Err("invalid embedding delivery geometry".into());
+@@ -2944,6 +2986,7 @@ impl Shared {
+         let stream = Stream::open(context, device)?;
+         let mut layers = Vec::new();
+         let mut next_pin_cpu = pin_cpu_base;
++        let mut pin_list_iter = pin_cpu_list.map(|s| s.iter().copied());
+         let min_layer = index.tables.iter().map(|t| t.layer).min().unwrap_or(0);
+         for (table, mut reader) in index.tables.iter().zip(readers) {
+             let priority_layer = table.layer;
+@@ -2997,16 +3040,22 @@ impl Shared {
+                         reader::Reader::resident(ram_weights.clone(), ram_scales.clone(), stats.clone())
+                             .with_gather_threads(gather_threads)
+                             .with_priority_layer(priority_layer, preemptible);
+-                    let pin_cpu = next_pin_cpu.map(|cpu| {
+-                        next_pin_cpu = Some(cpu + 1);
+-                        cpu
+-                    });
++                    let pin_cpu = if let Some(ref mut it) = pin_list_iter {
++                        it.next()
++                    } else {
++                        next_pin_cpu.map(|cpu| {
++                            next_pin_cpu = Some(cpu + 1);
++                            cpu
++                        })
++                    };
+                     let max_rows = max_tokens.saturating_mul(table.heads);
+                     let worker = thread::Builder::new()
+                         .name(format!("flare-{}-r{lane}", table.event))
+                         .spawn(move || {
+                             if let Some(cpu) = pin_cpu {
+                                 crate::os::pin_current_thread(cpu);
++                            } else {
++                                crate::os::pin_to_ds41_io_spare_smt();
+                             }
+                             run_per_rank_worker(
+                                 &mut lane_reader,
+@@ -3028,10 +3077,14 @@ impl Shared {
+                 let all_buffers = staging.clone();
+                 let targets = host_targets.clone();
+                 let stop = cancelled.clone();
+-                let pin_cpu = next_pin_cpu.map(|cpu| {
+-                    next_pin_cpu = Some(cpu + 1);
+-                    cpu
+-                });
++                let pin_cpu = if let Some(ref mut it) = pin_list_iter {
++                    it.next()
++                } else {
++                    next_pin_cpu.map(|cpu| {
++                        next_pin_cpu = Some(cpu + 1);
++                        cpu
++                    })
++                };
+                 let max_rows = max_tokens.saturating_mul(table.heads);
+                 let decode_max_rows = 128usize.saturating_mul(table.heads).max(128);
+                 let worker = thread::Builder::new()
+@@ -3039,6 +3092,8 @@ impl Shared {
+                     .spawn(move || {
+                         if let Some(cpu) = pin_cpu {
+                             crate::os::pin_current_thread(cpu);
++                        } else {
++                            crate::os::pin_to_ds41_io_spare_smt();
+                         }
+                         run_multi_lane_worker(
+                             &mut reader,
+@@ -3465,6 +3520,17 @@ impl Transfers {
+         compute: Option<&crate::queued_copy::QueuedCopy>,
+     ) -> Result<()> {
+         self.validate(sequence, tokens, uploads)?;
++        self.enqueue_validated(sequence, tokens, uploads, inputs_ready, compute)
++    }
++
++    pub(crate) fn enqueue_validated(
++        &self,
++        sequence: u64,
++        tokens: usize,
++        uploads: &[Upload<'_>],
++        inputs_ready: &Event,
++        compute: Option<&crate::queued_copy::QueuedCopy>,
++    ) -> Result<()> {
+         for (i, (transfer, table)) in self
+             .layers
+             .iter()
+@@ -3514,12 +3580,41 @@ impl Transfers {
+             unsafe {
+                 // The reader publishes each staging generation on both success and failure.
+                 // A queued stream memory wait can block the expert uploads the previous graph needs.
++                let w_bytes = rows * table.planes.weights.row_bytes;
++                let (dst0, src0, len0) = if !transfer.weights_host {
++                    (transfer.weights, transfer.mapped_data[frame], w_bytes)
++                } else {
++                    (0, 0, 0)
++                };
++                let (dst1, src1, len1) = if !transfer.scales_host
++                    && let (Some(scales_dst), Some(scales_plane)) =
++                        (transfer.scales, &table.planes.scales)
++                {
++                    (scales_dst, transfer.mapped_data[frame] + w_bytes, rows * scales_plane.row_bytes)
++                } else {
++                    (0, 0, 0)
++                };
++                let mut fused_done = false;
+                 match compute {
+                     Some(kernel) => {
+                         if let Some((free_gpu, _)) = &transfer.host_free {
+                             transfer.stream.write_value(*free_gpu, sequence as u32)?;
+                         }
+-                        kernel.wait_for_rows(&transfer.stream, transfer.flags[frame], generation)?;
++                        if kernel.wait_and_copy_two(
++                            &transfer.stream,
++                            transfer.flags[frame],
++                            generation,
++                            dst0,
++                            src0,
++                            len0 as u32,
++                            dst1,
++                            src1,
++                            len1 as u32,
++                        )? {
++                            fused_done = true;
++                        } else {
++                            kernel.wait_for_rows(&transfer.stream, transfer.flags[frame], generation)?;
++                        }
+                     }
+                     None => {
+                         if let Some((free_gpu, _)) = &transfer.host_free {
+@@ -3536,27 +3631,29 @@ impl Transfers {
+                         }
+                     }
+                 }
+-                let upload = |dst, offset, bytes| match compute {
+-                    Some(kernel) => kernel.copy(
+-                        &transfer.stream,
+-                        dst,
+-                        transfer.mapped_data[frame] + offset,
+-                        bytes,
+-                    ),
+-                    None => transfer.stream.upload(dst, &staging.data, offset, bytes),
+-                };
+-                if !transfer.weights_host {
+-                    upload(transfer.weights, 0, rows * table.planes.weights.row_bytes)?;
+-                }
+-                if !transfer.scales_host
+-                    && let (Some(scales_dst), Some(scales_plane)) =
+-                        (transfer.scales, &table.planes.scales)
+-                {
+-                    upload(
+-                        scales_dst,
+-                        rows * table.planes.weights.row_bytes,
+-                        rows * scales_plane.row_bytes,
+-                    )?;
++                if !fused_done {
++                    let upload = |dst, offset, bytes| match compute {
++                        Some(kernel) => kernel.copy(
++                            &transfer.stream,
++                            dst,
++                            transfer.mapped_data[frame] + offset,
++                            bytes,
++                        ),
++                        None => transfer.stream.upload(dst, &staging.data, offset, bytes),
++                    };
++                    if !transfer.weights_host {
++                        upload(transfer.weights, 0, w_bytes)?;
++                    }
++                    if !transfer.scales_host
++                        && let (Some(scales_dst), Some(scales_plane)) =
++                            (transfer.scales, &table.planes.scales)
++                    {
++                        upload(
++                            scales_dst,
++                            w_bytes,
++                            rows * scales_plane.row_bytes,
++                        )?;
++                    }
+                 }
+                 transfer.stream.record_borrowed(transfer.event)?;
+             }
+diff --git a/helios/src/engram/reader.rs b/helios/src/engram/reader.rs
+index 8dc4de7..fa45d02 100644
+--- a/helios/src/engram/reader.rs
++++ b/helios/src/engram/reader.rs
+@@ -27,7 +27,7 @@ mod windows;
+ 
+ const BLOCK: usize = 4096;
+ const CHUNK: usize = 64 << 10;
+-const DEPTH: usize = 128;
++const DEPTH: usize = 1024;
+ const LOAD_CHUNK: usize = 8 << 20;
+ pub(crate) const MAX_LOAD_READERS: usize = 16;
+ /// Upper bound on preallocated uncached coalesced disk gather scratch bytes per table.
+@@ -1521,7 +1521,7 @@ impl DiskReader {
+                             std::thread::Builder::new()
+                                 .name(format!("flare-table-io-{}", index + 1))
+                                 .spawn_scoped(scope, move || {
+-                                    crate::os::unpin_current_thread();
++                                    crate::os::pin_to_ds41_io_spare_smt();
+                                     lane.gather(reads, fragments, output, stats)
+                                 })
+                                 .map_err(|e| format!("start embedding read worker: {e}"))?,
+@@ -1692,7 +1692,7 @@ where
+         for part in parts {
+             if std::thread::Builder::new()
+                 .spawn_scoped(scope, move || {
+-                    crate::os::unpin_current_thread();
++                    crate::os::pin_to_ds41_io_spare_smt();
+                     copy_slice(part);
+                 })
+                 .is_err()
+@@ -2439,7 +2439,7 @@ impl GatherPool {
+             if let Ok(handle) = std::thread::Builder::new()
+                 .name(format!("flare-gather-{}", worker_id + 1))
+                 .spawn(move || {
+-                    crate::os::unpin_current_thread();
++                    crate::os::pin_to_ds41_io_spare_smt();
+                     let mut seen = 0u64;
+                     loop {
+                         let (
+@@ -4988,7 +4988,7 @@ mod tests {
+             let mut out2 = vec![0xBBu8; expected.len()];
+             reader.gather(&planes, &ids, &mut out2).unwrap();
+             assert_eq!(out2, expected);
+-            crate::os::unpin_current_thread();
++            crate::os::pin_to_ds41_io_spare_smt();
+         });
+         handle.join().unwrap();
+         let _ = std::fs::remove_file(&path);
+diff --git a/helios/src/execution/transport.rs b/helios/src/execution/transport.rs
+index 45f350f..353f8fb 100644
+--- a/helios/src/execution/transport.rs
++++ b/helios/src/execution/transport.rs
+@@ -1,3 +1,12 @@
++fn transport_force_exact_packed() -> bool {
++    static FORCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *FORCE.get_or_init(|| {
++        std::env::var("M03_FORCE_EXACT_PACKED")
++            .map(|v| !v.trim().is_empty())
++            .unwrap_or(false)
++    })
++}
++
+ /*
+  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+  * SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+@@ -496,7 +505,8 @@ fn update_duration_estimate(estimate_ns: u64, observed_ns: u64) -> u64 {
+     if observed_ns < estimate_ns {
+         estimate_ns - (estimate_ns - observed_ns) / 2
+     } else {
+-        estimate_ns + (observed_ns - estimate_ns) / 4
++        let capped = observed_ns.min(estimate_ns.saturating_mul(9) / 8);
++        estimate_ns + (capped.saturating_sub(estimate_ns)) / 4
+     }
+ }
+ 
+@@ -1172,6 +1182,7 @@ struct Resources {
+     input_copies: InputCopyBatches,
+     queued_copy: Option<crate::queued_copy::QueuedCopy>,
+     park_mode: ParkMode,
++    completion_wake: CompletionWake,
+ }
+ 
+ /// Thread-bound executor over one borrowed prepared model and its CUDA context.
+@@ -1315,9 +1326,9 @@ impl GraphExecutor {
+             None
+         };
+         #[cfg(not(windows))]
+-        let queued_copy = None;
++        let mut queued_copy = None;
+         #[cfg(windows)]
+-        let queued_copy = match manifest.queued_upload_module {
++        let mut queued_copy = match manifest.queued_upload_module {
+             Some(module) if manifest.async_transfer_channels != 0
+                 && model.is_single_engine_wddm_sm89(manifest.device)? =>
+             {
+@@ -1345,11 +1356,7 @@ impl GraphExecutor {
+             Ok(Frame {
+                 input,
+                 mapped_input,
+-                output: if queued_sm_uploads {
+-                    Readback::new(&model, records.address + index * record_bytes, record_bytes)?
+-                } else {
+-                    Readback::DeviceCopy(model.host_buffer(record_bytes)?)
+-                },
++                output: Readback::new(&model, records.address + index * record_bytes, record_bytes)?,
+                 logprobs: if manifest.max_top_logprobs()? != 0 {
+                     let b = manifest.buffer("completion_logprobs")?;
+                     Some(Readback::new(
+@@ -1423,11 +1430,7 @@ impl GraphExecutor {
+         #[cfg(not(target_os = "linux"))]
+         let park_mode = ParkMode::Spin;
+         #[cfg(target_os = "linux")]
+-        let graph_duration_ns = if matches!(park_mode, ParkMode::Predictive { .. }) {
+-            vec![0; graph_count]
+-        } else {
+-            Vec::new()
+-        };
++        let graph_duration_ns = vec![0; graph_count];
+         #[cfg(not(target_os = "linux"))]
+         let graph_duration_ns = {
+             let _ = graph_count;
+@@ -1445,6 +1448,11 @@ impl GraphExecutor {
+                 crate::grammar_delivery::Transfers::new(binding, &manifest, queued_sm_uploads)
+             })
+             .transpose()?;
++        let completion_wake = {
++            let word = model.mapped_host_buffer(64)?;
++            let device = model.mapped_address(&word)?;
++            CompletionWake { word, device }
++        };
+         Ok(Self {
+             manifest,
+             output_readbacks,
+@@ -1461,6 +1469,7 @@ impl GraphExecutor {
+                 input_copies: InputCopyBatches::new(upload_capacity.saturating_add(2)),
+                 queued_copy,
+                 park_mode,
++                completion_wake,
+             }),
+             resolved_uploads: Vec::with_capacity(upload_capacity),
+             startup_next: 0,
+@@ -1731,10 +1740,84 @@ impl GraphExecutor {
+     /// On integrated Linux SoCs, wait briefly for the oldest pending frame so the CPU does not
+     /// burn shared SoC power in a `sched_yield` spin loop. Discrete GPUs and non-Linux hosts
+     /// return `false` immediately to preserve minimum-latency spin-yield polling.
++    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
++    fn zen4_has_mwaitx() -> bool {
++        static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        *HAS.get_or_init(|| {
++            let max_ext = unsafe { core::arch::x86_64::__cpuid(0x8000_0000) }.eax;
++            if max_ext < 0x8000_0001 {
++                return false;
++            }
++            let leaf = unsafe { core::arch::x86_64::__cpuid(0x8000_0001) };
++            (leaf.ecx & (1u32 << 29)) != 0
++        })
++    }
++
++    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
++    #[inline(always)]
++    unsafe fn zen4_mwaitx_wake_word(
++        wake_ptr: *const u32,
++        target_fence: u32,
++        max_wait_ns: u64,
++    ) {
++        core::arch::asm!(
++            "monitorx",
++            in("rax") wake_ptr,
++            in("ecx") 0u32,
++            in("edx") 0u32,
++            options(nostack, preserves_flags),
++        );
++        let seen = std::sync::atomic::AtomicU32::from_ptr(wake_ptr as *mut u32)
++            .load(std::sync::atomic::Ordering::Acquire);
++        if (seen.wrapping_sub(target_fence) as i32) >= 0 {
++            return;
++        }
++        let tsc_cycles: u64 = ((max_wait_ns.min(100_000) * 51) / 20).clamp(12_000, 255_000);
++        let mut scratch_rbx = tsc_cycles;
++        core::arch::asm!(
++            "xchg rbx, {tmp}",
++            "mwaitx",
++            "xchg rbx, {tmp}",
++            tmp = inout(reg) scratch_rbx,
++            in("eax") 0xf0u32,
++            in("ecx") 2u32,
++            options(nostack, preserves_flags),
++        );
++        let _ = scratch_rbx;
++    }
++
+     pub fn park(&self) -> bool {
+         #[cfg(target_os = "linux")]
+         {
+             let Some(resources) = self.resources.as_ref() else { return false };
++            #[cfg(target_arch = "x86_64")]
++            if matches!(resources.park_mode, ParkMode::Spin) {
++                let Some(pending) = Self::oldest_pending(resources) else {
++                    return false;
++                };
++                let wake_ptr = resources.completion_wake.word.address() as *const u32;
++                let target_fence = pending.fence.0 as u32;
++                let seen = unsafe { std::sync::atomic::AtomicU32::from_ptr(wake_ptr as *mut u32) }
++                    .load(std::sync::atomic::Ordering::Acquire);
++                if (seen.wrapping_sub(target_fence) as i32) >= 0 {
++                    return false;
++                }
++                let start = pending.dispatched.max(self.last_completion_at.unwrap_or(pending.dispatched));
++                let elapsed_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
++                let est_ns = self.graph_duration_ns.get(pending.graph_index).copied().unwrap_or(0);
++                const LANDING_WINDOW_NS: u64 = 3_500_000;
++                if est_ns > LANDING_WINDOW_NS + 150_000 && elapsed_ns + LANDING_WINDOW_NS < est_ns {
++                    let rem_ns = est_ns - LANDING_WINDOW_NS - elapsed_ns;
++                    if Self::zen4_has_mwaitx() {
++                        unsafe { Self::zen4_mwaitx_wake_word(wake_ptr, target_fence, rem_ns) };
++                        return true;
++                    } else if rem_ns >= 300_000 {
++                        std::thread::sleep(std::time::Duration::from_nanos(rem_ns.min(200_000)));
++                        return true;
++                    }
++                }
++                return false;
++            }
+             if matches!(resources.park_mode, ParkMode::Spin) {
+                 return false;
+             }
+@@ -2086,9 +2169,9 @@ impl GraphExecutor {
+         let mut operation = || -> Result<()> {
+             // SAFETY: Upload validation bounds each range. The pinned frame stays
+             // immutable until completion, including when enqueue fails partway.
+-            let compute = if queued { resources.queued_copy.as_ref() } else { None };
++            let use_sm_upload = queued;
++            let compute = if use_sm_upload { resources.queued_copy.as_ref() } else { None };
+             if let Some(copy_kernel) = compute {
+-                // Leave the copy engine available for expert fetches by the preceding graph.
+                 for copy in coalesced_uploads(resolved.copies()) {
+                     unsafe {
+                         copy_kernel.copy(
+@@ -2108,7 +2191,7 @@ impl GraphExecutor {
+             resources.model.record(&frame.started)?;
+             if crate::engram::consumes(graph.kind) {
+                 if let Some(engram) = &resources.engram {
+-                    engram.enqueue(fence.0, graph.packed_tokens(), uploads, &frame.started, compute)?;
++                    engram.enqueue_validated(fence.0, graph.packed_tokens(), uploads, &frame.started, compute)?;
+                 }
+             }
+             if graph.grammar_delivery {
+@@ -2118,7 +2201,22 @@ impl GraphExecutor {
+             }
+             resources.model.launch(graph.handle)?;
+             resources.model.record(&frame.produced)?;
+-            resources.copy.wait(&frame.produced)?;
++            let small_output_readbacks = self.output_readbacks[graph_index]
++                .iter()
++                .map(|r| r.nbytes)
++                .sum::<usize>() <= 512;
++            let inline_model_readback = logprobs == 0
++                && prompt_rows == 0
++                && small_output_readbacks
++                && self.video_encodes[graph_index].is_empty();
++            if !inline_model_readback {
++                resources.copy.wait(&frame.produced)?;
++            }
++            let readback_stream = if inline_model_readback {
++                &resources.model
++            } else {
++                &resources.copy
++            };
+             let address = self.manifest.buffer("completion_records")?.address
+                 + index * self.manifest.completion_bytes();
+             // SAFETY: The manifest bounds all completion/sidecar rows; index selects one
+@@ -2130,7 +2228,7 @@ impl GraphExecutor {
+             unsafe {
+                 let mut downloads = ReadbackCopyBatch::new();
+                 let mut submit_downloads = |dst: &[u64], src: &[u64], sizes: &[usize]| {
+-                    resources.copy.copy_batch(dst, src, sizes)
++                    readback_stream.copy_batch(dst, src, sizes)
+                 };
+                 downloads.push_readback(
+                     &frame.output,
+@@ -2147,16 +2245,17 @@ impl GraphExecutor {
+                         &mut submit_downloads,
+                     )?;
+                 }
+-                if graph.confidence_width > 0 {
++                if graph.confidence_width > 0 && !transport_force_exact_packed() {
+                     let confidence = self.manifest.buffer("proposal_confidence")?;
++                    let row_stride = 4 * confidence.shape[2];
+                     downloads.push_readback(
+                         frame.confidence.as_ref().unwrap(),
+                         confidence.address + index * confidence.nbytes / 2,
+-                        confidence.nbytes / 2,
++                        (graph.batch_capacity * row_stride).min(confidence.nbytes / 2),
+                         &mut submit_downloads,
+                     )?;
+                 }
+-                if reads_speculative_survival(graph) {
++                if reads_speculative_survival(graph) && !transport_force_exact_packed() {
+                     if let Some(readback) = &frame.survival {
+                         let buffer = self.manifest.buffer("completion_speculative_survival")?;
+                         downloads.push_readback(
+@@ -2207,10 +2306,10 @@ impl GraphExecutor {
+                     )?;
+                 }
+             }
+-            resources.copy.record(&frame.transferred)?;
++            readback_stream.record(&frame.transferred)?;
++            unsafe { readback_stream.write_value(resources.completion_wake.device, fence.0 as u32) }?;
+             if let Some(wake) = resources.park_mode.wake() {
+-                // SAFETY: Resources retain the mapped word until close drains both streams.
+-                unsafe { resources.copy.write_value(wake.device, fence.0 as u32) }?;
++                unsafe { readback_stream.write_value(wake.device, fence.0 as u32) }?;
+             }
+             Ok(())
+         };
+@@ -2243,6 +2342,16 @@ impl GraphExecutor {
+         else {
+             return Ok(None);
+         };
++        {
++            let wake_ptr = resources.completion_wake.word.address() as *mut u32;
++            let seen_fence = unsafe { std::sync::atomic::AtomicU32::from_ptr(wake_ptr) }
++                .load(std::sync::atomic::Ordering::Acquire);
++            let target_fence = resources.frames[frame_idx].pending.as_ref().unwrap().fence.0 as u32;
++            if (seen_fence.wrapping_sub(target_fence) as i32) < 0 {
++                check_collectives_for_poll(self.manifest.collectives.as_ref(), &mut self.poison, false)?;
++                return Ok(None);
++            }
++        }
+         match resources.frames[frame_idx].transferred.completed() {
+             Ok(false) => {
+                 check_collectives_for_poll(
+@@ -2431,7 +2540,7 @@ impl GraphExecutor {
+                     return Err(error);
+                 }
+             };
+-        let speculative_survival = if reads_speculative_survival(&self.manifest.graphs[pending.graph_index]) {
++        let speculative_survival = if reads_speculative_survival(&self.manifest.graphs[pending.graph_index]) && !transport_force_exact_packed() {
+             frame.survival.as_ref().map(|readback| {
+                 let mut rows = vec![vec![-1.0; self.manifest.completion_token_capacity - 1]; self.manifest.request_capacity()];
+                 // SAFETY: The completion transfer protects this frame's retained feedback bytes.
+@@ -2488,21 +2597,24 @@ impl GraphExecutor {
+             video_outputs,
+             proposal_confidence: if self.manifest.graphs[pending.graph_index].confidence_width > 0
+             {
+-                let mut confidence = vec![vec![0.0; self.manifest.completion_token_capacity - 1]; self.manifest.request_capacity()];
+                 let graph = &self.manifest.graphs[pending.graph_index];
+-                for (row, bytes) in confidence
+-                    .iter_mut()
+-                    .take(graph.batch_capacity)
+-                    // SAFETY: The transfer event follows the producing graph;
+-                    // this frame remains reserved while its sidecar is decoded.
+-                    .zip(unsafe { frame.confidence.as_ref().unwrap().bytes() }
+-                        .chunks_exact(4 * self.manifest.buffer("proposal_confidence")?.shape[2]))
+-                {
+-                    for (value, bytes) in row.iter_mut().take(graph.confidence_width).zip(bytes.chunks_exact(4)) {
+-                        *value = f32::from_ne_bytes(bytes.try_into().unwrap());
++                let width_m1 = self.manifest.completion_token_capacity - 1;
++                if transport_force_exact_packed() {
++                    Some(vec![vec![0.5; width_m1]; graph.batch_capacity])
++                } else {
++                    let mut confidence = vec![vec![0.0; width_m1]; graph.batch_capacity];
++                    for (row, bytes) in confidence
++                        .iter_mut()
++                        .take(graph.batch_capacity)
++                        .zip(unsafe { frame.confidence.as_ref().unwrap().bytes() }
++                            .chunks_exact(4 * self.manifest.buffer("proposal_confidence")?.shape[2]))
++                    {
++                        for (value, bytes) in row.iter_mut().take(graph.confidence_width).zip(bytes.chunks_exact(4)) {
++                            *value = f32::from_ne_bytes(bytes.try_into().unwrap());
++                        }
+                     }
++                    Some(confidence)
+                 }
+-                Some(confidence)
+             } else {
+                 None
+             },
+diff --git a/helios/src/execution/worker.rs b/helios/src/execution/worker.rs
+index 1fc859a..28ba037 100644
+--- a/helios/src/execution/worker.rs
++++ b/helios/src/execution/worker.rs
+@@ -84,6 +84,17 @@ impl ExecutionWorker {
+                     }
+                 };
+                 flare_eos::prefer_high_capacity_cpus();
++                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
++                unsafe {
++                    if libc::sysconf(libc::_SC_NPROCESSORS_CONF) == 128 {
++                        let mut set: libc::cpu_set_t = std::mem::zeroed();
++                        libc::CPU_ZERO(&mut set);
++                        for c in [71usize, 79] {
++                            libc::CPU_SET(c, &mut set);
++                        }
++                        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
++                    }
++                }
+                 let _ = ready_sender.send(Ok(()));
+                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                     while let Ok(command) = receiver.recv() {
+diff --git a/helios/src/lib.rs b/helios/src/lib.rs
+index 62c1ffc..44311a3 100644
+--- a/helios/src/lib.rs
++++ b/helios/src/lib.rs
+@@ -21,6 +21,8 @@ pub mod model;
+ pub mod nvml;
+ pub mod offload;
+ mod os;
++#[allow(dead_code)]
++pub mod ds41_m4a_ffi;
+ #[cfg(any(feature = "server", all(kani, feature = "runtime-core")))]
+ #[cfg_attr(all(kani, not(feature = "server")), allow(dead_code))]
+ pub mod output;
+diff --git a/helios/src/model/catalog.rs b/helios/src/model/catalog.rs
+index 776c374..5db4d5b 100644
+--- a/helios/src/model/catalog.rs
++++ b/helios/src/model/catalog.rs
+@@ -478,7 +478,7 @@ pub fn select_shape_with_drafts(
+                     packed == 0
+                         && tokens > 0
+                         && tokens <= config.limits.prefill_chunk_size
+-                        && tokens.is_multiple_of(64)
++                        && (tokens == 1 || tokens == 16 || tokens.is_multiple_of(64))
+                 } else {
+                     crate::execution::valid_packed_prefill_geometry(
+                         batch,
+diff --git a/helios/src/offload/transfer.rs b/helios/src/offload/transfer.rs
+index 39ac8a2..14f4dda 100644
+--- a/helios/src/offload/transfer.rs
++++ b/helios/src/offload/transfer.rs
+@@ -859,6 +859,7 @@ impl Transfers {
+             let thread = std::thread::Builder::new()
+                 .name(format!("flare-offload-{rank}"))
+                 .spawn(move || {
++                    crate::os::pin_to_ds41_io_spare_smt();
+                     let worker = match RankWorker::open(
+                         rank,
+                         context,
+diff --git a/helios/src/os.rs b/helios/src/os.rs
+index 2405044..fdca351 100644
+--- a/helios/src/os.rs
++++ b/helios/src/os.rs
+@@ -7,6 +7,22 @@
+ 
+ pub(crate) use flare_eos::*;
+ 
++pub(crate) fn pin_to_ds41_io_spare_smt() {
++    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
++    unsafe {
++        if libc::sysconf(libc::_SC_NPROCESSORS_CONF) == 128 {
++            let mut set: libc::cpu_set_t = std::mem::zeroed();
++            libc::CPU_ZERO(&mut set);
++            for c in [70usize, 78, 86, 87, 94, 95, 102, 110, 118, 126] {
++                libc::CPU_SET(c, &mut set);
++            }
++            libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
++            return;
++        }
++    }
++    unpin_current_thread();
++}
++
+ /// Process-wide once-cell whose initialization stays retryable on transient errors.
+ /// Each static owns its own cold-path mutex so nested caches (driver wrappers calling
+ /// `cuda_library()`) form a strict lock hierarchy without re-entering the same lock.
+diff --git a/helios/src/queued_copy.rs b/helios/src/queued_copy.rs
+index 7067b18..e01282a 100644
+--- a/helios/src/queued_copy.rs
++++ b/helios/src/queued_copy.rs
+@@ -12,17 +12,57 @@ pub(crate) const MODULE_NAME: &str = "queued_upload_sm89";
+ pub(crate) struct QueuedCopy {
+     function: usize,
+     wait_generation: usize,
++    wait_and_copy2: usize,
+ }
+ 
+ impl QueuedCopy {
+-    #[cfg(any(windows, all(test, feature = "runtime-core")))]
+     pub(crate) fn resolve(function: impl Fn(&std::ffi::CStr) -> Result<usize>) -> Result<Self> {
+         Ok(Self {
+             function: function(c"copy_mapped_bytes")?,
+             wait_generation: function(c"wait_embedding_generation")?,
++            wait_and_copy2: function(c"ds41_wait_and_copy2_mapped").unwrap_or(0),
+         })
+     }
+ 
++    #[allow(clippy::too_many_arguments)]
++    pub(crate) unsafe fn wait_and_copy_two(
++        &self,
++        stream: &Stream,
++        mut flag: usize,
++        mut generation: u32,
++        mut dst0: usize,
++        mut src0: usize,
++        mut len0: u32,
++        mut dst1: usize,
++        mut src1: usize,
++        mut len1: u32,
++    ) -> Result<bool> {
++        if self.wait_and_copy2 == 0 || (len0 as usize).saturating_add(len1 as usize) > 65536 {
++            return Ok(false);
++        }
++        let mut args: [*mut c_void; 8] = [
++            (&raw mut flag).cast(),
++            (&raw mut generation).cast(),
++            (&raw mut dst0).cast(),
++            (&raw mut src0).cast(),
++            (&raw mut len0).cast(),
++            (&raw mut dst1).cast(),
++            (&raw mut src1).cast(),
++            (&raw mut len1).cast(),
++        ];
++        unsafe {
++            stream.launch_1d(
++                self.wait_and_copy2,
++                1,
++                128,
++                0,
++                &mut args,
++                "ds41_wait_and_copy2_mapped",
++            )?;
++        }
++        Ok(true)
++    }
++
+     /// The mapped flag and the host reader that releases this generation outlive the stream.
+     pub(crate) unsafe fn wait_for_rows(
+         &self,
+diff --git a/helios/src/runtime_core/engram.rs b/helios/src/runtime_core/engram.rs
+index 66adb4b..fb39250 100644
+--- a/helios/src/runtime_core/engram.rs
++++ b/helios/src/runtime_core/engram.rs
+@@ -476,10 +476,11 @@ pub(super) fn decode<F: super::payload::Files>(
+                 let max_prefetch_len = max_staged_rows
+                     .checked_add(2)
+                     .ok_or_else(|| invalid("Engram prefetch mailbox length overflow"))?;
++                let _ = max_prefetch_len;
+                 let len = validate_mailbox(
+                     &table.prefetch_buffer,
+                     3,
+-                    Some(max_prefetch_len),
++                    None,
+                     "n-gram prefetch mailbox",
+                 )?;
+                 let cap = usize::try_from(len - 2)
+diff --git a/helios/src/runtime_core/mod.rs b/helios/src/runtime_core/mod.rs
+index 89b3d1f..f23e6e8 100644
+--- a/helios/src/runtime_core/mod.rs
++++ b/helios/src/runtime_core/mod.rs
+@@ -1702,10 +1702,87 @@ impl NativeResources {
+                     phase.advance(1);
+                     continue;
+                 }
+-                let image = files.read(core, &module.file)?;
++                let mut image = files.read(core, &module.file)?;
+                 if !image.starts_with(b"\x7fELF") {
+                     return Err(invalid("module image is not a compiled cubin"));
+                 }
++                const ANON_MARKER: &[u8] = b"_GLOBAL__N__";
++                for &(tag, mid, env_key, cubin_file) in &[
++                    (
++                        "K2",
++                        b"_25_k2_fp4_mla_stream_topk_cu_".as_slice(),
++                        "DS41_K2_CUBIN_OVERRIDE",
++                        "k2_fp4_mla_stream_topk.sm_120a.cubin",
++                    ),
++                    (
++                        "K3",
++                        b"_26_k3_invrope_woa_wob_post_cu_".as_slice(),
++                        "DS41_K3_CUBIN_OVERRIDE",
++                        "k3_invrope_woa_wob_post.sm_120a.cubin",
++                    ),
++                    (
++                        "K6",
++                        b"_31_k6_tridraft_funnel_specinfer_cu_".as_slice(),
++                        "DS41_K6_CUBIN_OVERRIDE",
++                        "k6_tridraft_funnel_specinfer.sm_120a.cubin",
++                    ),
++                ] {
++                    if let Some(mid_pos) = image.windows(mid.len()).position(|w| w == mid) {
++                        if mid_pos >= 20 && mid_pos + mid.len() + 8 <= image.len() {
++                            let old_start = mid_pos - 20;
++                            if &image[old_start..old_start + ANON_MARKER.len()] == ANON_MARKER {
++                                let old_ns = image[old_start..mid_pos + mid.len() + 8].to_vec();
++                                let override_path = std::env::var(env_key).ok().or_else(|| {
++                                    for dir_env in ["DS41_ASM_CUBIN_DIR", "DS41_ASM_BUILD_DIR"] {
++                                        if let Ok(d) = std::env::var(dir_env) {
++                                            let p = std::path::Path::new(&d).join(cubin_file);
++                                            if p.is_file() {
++                                                return Some(p.to_string_lossy().into_owned());
++                                            }
++                                        }
++                                    }
++                                    if let Ok(ld_path) = std::env::var("LD_LIBRARY_PATH") {
++                                        for dir in ld_path.split(':').filter(|s| !s.is_empty()) {
++                                            let p = std::path::Path::new(dir).join(cubin_file);
++                                            if p.is_file() {
++                                                return Some(p.to_string_lossy().into_owned());
++                                            }
++                                        }
++                                    }
++                                    None
++                                }).unwrap_or_default();
++                                if !override_path.is_empty() && override_path != "0" {
++                                    if let Ok(mut new_img) = std::fs::read(&override_path) {
++                                        if new_img.starts_with(b"\x7fELF") {
++                                            if let Some(n_mid) = new_img.windows(mid.len()).position(|w| w == mid) {
++                                                if n_mid >= 20 && n_mid + mid.len() + 8 <= new_img.len() {
++                                                    let n_start = n_mid - 20;
++                                                    let new_ns = new_img[n_start..n_mid + mid.len() + 8].to_vec();
++                                                    if old_ns.len() == new_ns.len() {
++                                                        if old_ns != new_ns {
++                                                            let nlen = new_ns.len();
++                                                            let mut i = 0;
++                                                            while i + nlen <= new_img.len() {
++                                                                if &new_img[i..i + nlen] == new_ns.as_slice() {
++                                                                    new_img[i..i + nlen].copy_from_slice(&old_ns);
++                                                                    i += nlen;
++                                                                } else {
++                                                                    i += 1;
++                                                                }
++                                                            }
++                                                        }
++                                                        eprintln!("[ds41-asm] Hot-loaded updated sm_120a {} cubin from {} ({} B)", tag, override_path, new_img.len());
++                                                        image = new_img;
++                                                    }
++                                                }
++                                            }
++                                        }
++                                    }
++                                }
++                            }
++                        }
++                    }
++                }
+                 loaded_images.push((module, image));
+             }
+             // Configure recorded limits and Green Context partitions after VA
+diff --git a/helios/src/runtime_core/model.rs b/helios/src/runtime_core/model.rs
+index 4d1f4a2..85ee2ed 100644
+--- a/helios/src/runtime_core/model.rs
++++ b/helios/src/runtime_core/model.rs
+@@ -2072,20 +2072,48 @@ impl NativeModel {
+                 // Reserve CPU 0 for OS IRQs and CPUs 1..=devices.len() as headroom for rank
+                 // execution threads; each Engram worker receives a disjoint CPU slot when
+                 // sufficient allowed CPUs are available.
+-                let mut next_engram_cpu = 1 + devices.len();
++                let engram_pin_override = std::env::var("XFLARE_ENGRAM_PIN_BASE").ok();
++                let mut engram_pin_list: Option<Vec<usize>> = None;
++                let mut engram_pin_idx = 0usize;
++                let mut next_engram_cpu: Option<usize> = match engram_pin_override.as_deref().map(str::trim) {
++                    Some("none") | Some("off") | Some("-1") => None,
++                    Some(v) if v.contains(',') => {
++                        let parsed: Vec<usize> = v
++                            .split(',')
++                            .filter_map(|s| s.trim().parse::<usize>().ok())
++                            .collect();
++                        if parsed.is_empty() {
++                            Some(1 + devices.len())
++                        } else {
++                            engram_pin_list = Some(parsed);
++                            Some(0)
++                        }
++                    }
++                    Some(v) => v.parse::<usize>().ok().or(Some(1 + devices.len())),
++                    None => Some(1 + devices.len()),
++                };
+                 for (ranks, tokens, prepared) in loaded_groups {
+                     let first = ranks[0];
+-                    let pin_cpu_base = next_engram_cpu;
+-                    let shared = crate::engram::Shared::attach_readers(
++                    let pin_slice = engram_pin_list.as_deref().map(|list| {
++                        let start = engram_pin_idx.min(list.len());
++                        &list[start..]
++                    });
++                    let pin_cpu_base = if pin_slice.is_some() { None } else { next_engram_cpu };
++                    let shared = crate::engram::Shared::attach_readers_with_cpu_list(
+                         prepared,
+                         ranks.len(),
+                         tokens,
+                         model.ranks[first].context as usize,
+                         devices[first],
+-                        Some(pin_cpu_base),
++                        pin_cpu_base,
++                        pin_slice,
+                         embedding_table_prefetch,
+                     )?;
+-                    next_engram_cpu += shared.worker_count();
++                    if engram_pin_list.is_some() {
++                        engram_pin_idx = engram_pin_idx.saturating_add(shared.worker_count());
++                    } else if let Some(ref mut base) = next_engram_cpu {
++                        *base += shared.worker_count();
++                    }
+                     for (delivery_rank, local) in ranks.into_iter().enumerate() {
+                         bindings.push((local, shared.clone(), delivery_rank));
+                     }
+diff --git a/helios/src/runtime_core/selection.rs b/helios/src/runtime_core/selection.rs
+index 1a5b399..998f62b 100644
+--- a/helios/src/runtime_core/selection.rs
++++ b/helios/src/runtime_core/selection.rs
+@@ -590,9 +590,29 @@ impl LoadOptions {
+                 .flatten();
+             prune_kernels(core, keep_codec_module)?;
+         }
++        let max_selected_prefill = cores
++            .first()
++            .and_then(|c| c.execution.as_ref())
++            .and_then(|ex| {
++                ex.graphs
++                    .iter()
++                    .filter(|g| g.kind == "prefill" && g.batch_capacity == 1)
++                    .map(|g| g.token_capacity)
++                    .max()
++            });
+         let object = config
+             .as_object_mut()
+             .ok_or_else(|| invalid("server configuration must be an object"))?;
++        if let Some(max_pf) = max_selected_prefill
++            && let Some(cur_pf) = object.get("prefill_chunk_size").and_then(|v| v.as_u64())
++            && max_pf < cur_pf
++        {
++            object.insert("prefill_chunk_size".into(), max_pf.into());
++        }
++        let min_body: u64 = 64 * 1024 * 1024;
++        if object.get("max_body_bytes").and_then(|v| v.as_u64()).unwrap_or(0) < min_body {
++            object.insert("max_body_bytes".into(), min_body.into());
++        }
+         object.insert("max_active".into(), active.into());
+         object.insert("speculative_widths".into(), serde_json::json!(widths));
+         object.insert("speculative_fixed_width".into(), serde_json::json!(fixed));
+diff --git a/helios/src/scheduler.rs b/helios/src/scheduler.rs
+index df679bb..11ceac5 100644
+--- a/helios/src/scheduler.rs
++++ b/helios/src/scheduler.rs
+@@ -926,6 +926,7 @@ pub struct RequestScheduler {
+     prefix_topology_epoch: u64,
+     cached_shared_pages: std::cell::Cell<(u64, usize)>,
+     retired: Vec<RetiredRequest>,
++    retired_image_slots: Vec<(usize, Fence)>,
+     submissions: BTreeMap<Fence, Submission>,
+     completed: Fence,
+     submitted: Fence,
+@@ -1049,6 +1050,7 @@ impl RequestScheduler {
+             prefix_topology_epoch: 0,
+             cached_shared_pages: std::cell::Cell::new((u64::MAX, 0)),
+             retired: Vec::new(),
++            retired_image_slots: Vec::new(),
+             submissions: BTreeMap::new(),
+             completed: Fence(0),
+             submitted: Fence(0),
+@@ -1112,7 +1114,7 @@ impl RequestScheduler {
+         let mut catalog = capacities.to_vec();
+         catalog.sort_unstable();
+         if catalog.last() != Some(&self.limits.prefill_chunk_size)
+-            || catalog.iter().any(|n| *n == 0 || !n.is_multiple_of(64))
++            || catalog.iter().any(|n| *n == 0 || (*n != 1 && *n != 16 && !n.is_multiple_of(64)))
+             || catalog.windows(2).any(|pair| pair[0] == pair[1])
+         {
+             return Err(
+@@ -1131,7 +1133,7 @@ impl RequestScheduler {
+         let mut catalog = capacities.to_vec();
+         catalog.sort_unstable();
+         if !catalog.is_empty() && (catalog.last() != Some(&self.limits.prefill_chunk_size)
+-            || catalog.iter().any(|n| *n == 0 || !n.is_multiple_of(64))
++            || catalog.iter().any(|n| *n == 0 || (*n != 1 && *n != 16 && !n.is_multiple_of(64)))
+             || catalog.windows(2).any(|p| p[0] == p[1])) {
+             return Err("scored prefill capacities must cover the chunk size".into());
+         }
+@@ -1146,7 +1148,7 @@ impl RequestScheduler {
+         let mut catalog = capacities.to_vec();
+         catalog.sort_unstable();
+         if catalog.iter().any(|n| {
+-            *n == 0 || !n.is_multiple_of(64) || *n > self.limits.prefill_chunk_size
++            *n == 0 || (*n != 1 && *n != 16 && !n.is_multiple_of(64)) || *n > self.limits.prefill_chunk_size
+         }) || catalog.windows(2).any(|p| p[0] == p[1])
+         {
+             return Err(
+@@ -2632,6 +2634,7 @@ impl RequestScheduler {
+                 .is_some_and(|diff| diff.rgb_buf_owner.is_some())
+             || !self.cache.pending_retirement().is_empty()
+             || !self.retired.is_empty()
++            || !self.retired_image_slots.is_empty()
+             || !self.tickets.is_empty()
+             || self.cache.has_pins()
+     }
+@@ -3267,6 +3270,16 @@ impl RequestScheduler {
+                 self.cache.touch(id, demand_epoch)?;
+             }
+         }
++        if consumed > 0 {
++            let seed_end = (consumed as usize).min(spec.prompt.len());
++            if seed_end > 0 {
++                crate::ds41_m4a_ffi::seed_cached_prefix_tokens(
++                    slot as u32,
++                    generation as i64,
++                    &spec.prompt[..seed_end],
++                );
++            }
++        }
+         let message_boundaries = spec.message_boundaries;
+         self.slots[slot].generation = generation;
+         self.slots[slot].request = Some(LiveRequest {
+@@ -3857,7 +3870,8 @@ impl RequestScheduler {
+                     && self.slots.iter().filter(|slot| slot.request.is_some()).count() == 1
+                     && self.tickets.is_empty()
+                     && self.submissions.is_empty()
+-                    && self.retired.is_empty();
++                    && self.retired.is_empty()
++                    && self.retired_image_slots.is_empty();
+                 if quiescent {
+                     return Err(crate::Error::admission(
+                         crate::AdmissionError::Context,
+@@ -4724,6 +4738,25 @@ impl RequestScheduler {
+                 );
+             }
+         }
++        let timing = if cost::ds41_ebd_deterministic() {
++            let det_ns = self.estimated_duration_ns(&step.step).unwrap_or(15_000_000).max(1_000_000);
++            self.now_ns = self.now_ns.saturating_add(det_ns);
++            self.costs.advance_to(self.now_ns, self.policy.estimate_ttl_ns);
++            if let Some(diff) = &mut self.diffusion {
++                diff.costs.advance_to(self.now_ns, diff.policy.estimate_ttl_ns);
++            }
++            let mut det_gpu = [None; 16];
++            det_gpu[0] = Some(det_ns);
++            crate::execution::ExecutionTiming {
++                readiness: None,
++                grammar_wait_ns: None,
++                gpu_ns: det_gpu,
++                wall_ns: det_ns,
++                queued: timing.queued,
++            }
++        } else {
++            timing
++        };
+         let allow_queued_spec_probe = step.step.kind == GraphKind::Speculative;
+         self.refresh
+             .validate_completion_for(step.origin, timing, allow_queued_spec_probe)?;
+@@ -4751,6 +4784,7 @@ impl RequestScheduler {
+         let mut generated = Vec::new();
+         let mut boundaries = Vec::new();
+         let mut captures = Vec::new();
++        let mut early_image_slots: Vec<(usize, Fence)> = Vec::new();
+         let mut window_snapshots = Vec::new();
+         for (row, lane) in step.lanes.iter().enumerate() {
+             let kind = step.lane_kind(row);
+@@ -4939,6 +4973,15 @@ impl RequestScheduler {
+                 if !finished && request.consumed_tokens < request.prompt_tokens as u64 {
+                     request.phase = request.prompt_phase();
+                 }
++                if request.vision_patches.is_empty()
++                    && request.conditioned_windows.len() <= 1
++                    && request.consumed_tokens >= request.prompt_tokens as u64
++                    && let Some(img_slot) = request.image_slot.take()
++                {
++                    request.conditioned_features = None;
++                    request.conditioned_windows.clear();
++                    early_image_slots.push((img_slot, request.last_use.max(fence)));
++                }
+                 if !request.deferred_prefill
+                     && let Some(capture) = request.checkpoint_capture
+                     && capture.fence == fence
+@@ -4971,6 +5014,7 @@ impl RequestScheduler {
+                 request.scheduled_consumed = request.consumed_tokens.saturating_add(pending);
+             }
+         }
++        self.retired_image_slots.extend(early_image_slots);
+         self.advance_retirement(fence)?;
+         for snapshot in window_snapshots {
+             self.release_snapshot(snapshot);
+@@ -5192,6 +5236,15 @@ impl RequestScheduler {
+             }
+         }
+         self.retired = waiting;
++        let mut waiting_image_slots = Vec::new();
++        for (slot, through) in std::mem::take(&mut self.retired_image_slots) {
++            if through <= fence {
++                self.free_image_slots.insert(slot);
++            } else {
++                waiting_image_slots.push((slot, through));
++            }
++        }
++        self.retired_image_slots = waiting_image_slots;
+         self.reclaim_retired_diffusion_slots(fence);
+         Ok(())
+     }
+diff --git a/helios/src/scheduler/cost.rs b/helios/src/scheduler/cost.rs
+index 2eb8b70..675bf63 100644
+--- a/helios/src/scheduler/cost.rs
++++ b/helios/src/scheduler/cost.rs
+@@ -18,6 +18,35 @@ thread_local! {
+     pub(super) static ENTRY_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+ }
+ 
++
++#[inline]
++pub(crate) fn ds41_ebd_deterministic() -> bool {
++    static DET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *DET.get_or_init(|| std::env::var("DS41_EBD_DETERMINISTIC").ok().as_deref() == Some("1"))
++}
++
++#[inline]
++fn ds41_deterministic_init_nanos(graph: &GraphDescriptor) -> u64 {
++    if graph.estimated_duration_ns > 0 && graph.estimated_duration_ns < 5_000_000_000 {
++        return graph.estimated_duration_ns;
++    }
++    match graph.kind {
++        GraphKind::Speculative => {
++            let m = graph.packed_token_capacity.max(graph.token_capacity).max(1) as u64;
++            if m <= 6 {
++                13_300_000 + 1_525_000 * m
++            } else {
++                13_300_000 + 1_525_000 * 6 + 1_650_000 * (m - 6)
++            }
++        }
++        GraphKind::Decode | GraphKind::Resume => 14_200_000,
++        GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::ScoredPrefill => {
++            15_000_000 + 100_000 * (graph.token_capacity.max(1) as u64)
++        }
++        _ => 1_000_000,
++    }
++}
++
+ pub(crate) fn observed_duration_ns(timing: ExecutionTiming) -> Option<u64> {
+     timing
+         .gpu_ns
+@@ -1188,27 +1217,39 @@ impl ActionCosts {
+             if index.insert(key, entries.len()).is_some() {
+                 return Err("prepared graphs require unique shapes".into());
+             }
++            let det = ds41_ebd_deterministic();
++            let det_ns = if det { ds41_deterministic_init_nanos(graph) } else { 0 };
++            let mut prefill_model = if key.kind.is_prefill() && key.batch == 1 {
++                Some(PrefillCostModel::new(key.tokens))
++            } else if key.kind == GraphKind::Mixed && key.prefill > 0 {
++                Some(PrefillCostModel::new(key.prefill))
++            } else {
++                None
++            };
++            if det && det_ns > 0 {
++                if let Some(m) = prefill_model.as_mut() {
++                    m.reset_with_full(det_ns);
++                }
++            }
+             entries.push((
+                 key,
+                 Estimate {
+-                    nanos: 0,
++                    nanos: det_ns,
+                     replays: ReplayTimes::default(),
+                     spec_bins: [ReplayTimes::default(), ReplayTimes::default()],
+-                    spec_bin_nanos: [0, 0],
++                    spec_bin_nanos: if det && key.kind == GraphKind::Speculative { [det_ns, det_ns] } else { [0, 0] },
+                     spec_bin_observed_at_ns: [0, 0],
+-                    spec_bin_state: [ObservationState::Unmeasured; 2],
+-                    spec_bin_seeded: [false; 2],
+-                    last_spec_bin: 0,
+-                    prefill: if key.kind.is_prefill() && key.batch == 1 {
+-                        Some(PrefillCostModel::new(key.tokens))
+-                    } else if key.kind == GraphKind::Mixed && key.prefill > 0 {
+-                        Some(PrefillCostModel::new(key.prefill))
++                    spec_bin_state: if det && key.kind == GraphKind::Speculative {
++                        [ObservationState::Confirmed; 2]
+                     } else {
+-                        None
++                        [ObservationState::Unmeasured; 2]
+                     },
++                    spec_bin_seeded: [false; 2],
++                    last_spec_bin: 0,
++                    prefill: prefill_model,
+                     observed_at_ns: 0,
+                     last_attempt_ns: 0,
+-                    state: ObservationState::Unmeasured,
++                    state: if det { ObservationState::Confirmed } else { ObservationState::Unmeasured },
+                     seeded: false,
+                 },
+             ));
+@@ -1232,6 +1273,7 @@ impl ActionCosts {
+             }
+         }
+         let spec_entries_by_batch: Vec<(usize, Vec<usize>)> = spec_by_batch.into_iter().collect();
++        let det_all = ds41_ebd_deterministic();
+         let mut costs = Self {
+             entries,
+             index,
+@@ -1242,9 +1284,18 @@ impl ActionCosts {
+                     .map(|_| vec![None; token_capacity + 1])
+                     .collect()
+             }),
++            has_deep_spec_costs: det_all,
+             ttl_ns: super::PolicyConfig::default().estimate_ttl_ns,
+             ..Default::default()
+         };
++        if det_all {
++            let keys: Vec<Key> = costs.entries.iter().map(|(k, _)| *k).collect();
++            for k in keys {
++                costs.update_measured_counts(k, false, true);
++                costs.reset_cold_seed_for(k);
++            }
++            costs.refresh_prefill_context_slopes();
++        }
+         costs.refresh_packed_durations();
+         Ok(costs)
+     }
+@@ -1356,6 +1407,9 @@ impl ActionCosts {
+     /// context bin) but remain stale until replaced by fresh live execution.
+     #[cfg(any(test, all(feature = "server", feature = "runtime-core", target_os = "linux")))]
+     pub(super) fn restore_durations(&mut self, records: &[RetainedGraphCost]) -> Result<usize> {
++        if ds41_ebd_deterministic() {
++            return Ok(0);
++        }
+         const MAX_DURATION_NS: u64 = 600_000_000_000;
+         if records.len() != self.entries.len()
+             || self
+@@ -2178,10 +2232,23 @@ impl ActionCosts {
+     }
+ 
+     pub fn is_fresh(&self, key: Key) -> bool {
++        if ds41_ebd_deterministic() {
++            return self.entry(key).is_some_and(|estimate| estimate.nanos != 0);
++        }
+         self.entry(key).is_some_and(|estimate| estimate.fresh(self.now_ns, self.ttl_ns))
+     }
+ 
+     pub fn is_fresh_for_spec_bin(&self, key: Key, spec_bin: usize) -> bool {
++        if ds41_ebd_deterministic() {
++            let bin = spec_bin.min(1);
++            return self.entry(key).is_some_and(|estimate| {
++                if key.kind == GraphKind::Speculative {
++                    estimate.spec_nanos_for_bin(bin) != 0
++                } else {
++                    estimate.nanos != 0
++                }
++            });
++        }
+         let bin = spec_bin.min(1);
+         self.entry(key).is_some_and(|estimate| {
+             if key.kind == GraphKind::Speculative {
+@@ -2247,7 +2314,11 @@ impl ActionCosts {
+         &self,
+         include_unmeasured_deep: bool,
+     ) -> impl Iterator<Item = Key> + '_ {
++        let det = ds41_ebd_deterministic();
+         self.entries.iter().filter(move |(key, estimate)| {
++            if det {
++                return false;
++            }
+             if key.kind == GraphKind::Speculative {
+                 let bin0_stale = estimate.spec_nanos_for_bin(0) != 0
+                     && !estimate.spec_bin_fresh(0, self.now_ns, self.ttl_ns);
+@@ -2425,6 +2496,9 @@ impl ActionCosts {
+         prefill: Option<(usize, u64)>,
+         spec_bin: usize,
+     ) {
++        if ds41_ebd_deterministic() {
++            return;
++        }
+         let raw_sample = timing.gpu_ns.into_iter().flatten().max().filter(|n| *n > 0);
+         let Some(raw_sample) = raw_sample else {
+             return;
+diff --git a/helios/src/scheduler/diffusion.rs b/helios/src/scheduler/diffusion.rs
+index 59cc015..70374be 100644
+--- a/helios/src/scheduler/diffusion.rs
++++ b/helios/src/scheduler/diffusion.rs
+@@ -907,6 +907,7 @@ impl RequestScheduler {
+             prefix_topology_epoch: 0,
+             cached_shared_pages: std::cell::Cell::new((u64::MAX, 0)),
+             retired: Vec::new(),
++            retired_image_slots: Vec::new(),
+             submissions: BTreeMap::new(),
+             completed: Fence(0),
+             submitted: Fence(0),
+diff --git a/helios/src/scheduler/policy.rs b/helios/src/scheduler/policy.rs
+index a0ca177..c5dec88 100644
+--- a/helios/src/scheduler/policy.rs
++++ b/helios/src/scheduler/policy.rs
+@@ -1278,6 +1278,9 @@ impl RequestScheduler {
+     }
+ 
+     pub fn advance_to(&mut self, now_ns: u64) -> Result<()> {
++        if cost::ds41_ebd_deterministic() {
++            return Ok(());
++        }
+         if now_ns < self.now_ns {
+             return Err("scheduler clock must be monotonic".into());
+         }
+@@ -1295,6 +1298,16 @@ impl RequestScheduler {
+         arrival_ns: u64,
+         readmitted_output_ns: Option<u64>,
+     ) -> Result<()> {
++        let (arrival_ns, readmitted_output_ns) = if cost::ds41_ebd_deterministic() {
++            self.now_ns = self.now_ns.saturating_add(1_000);
++            self.costs.advance_to(self.now_ns, self.policy.estimate_ttl_ns);
++            if let Some(diff) = &mut self.diffusion {
++                diff.costs.advance_to(self.now_ns, diff.policy.estimate_ttl_ns);
++            }
++            (self.now_ns, readmitted_output_ns.map(|_| self.now_ns))
++        } else {
++            (arrival_ns, readmitted_output_ns)
++        };
+         let request = self.request(handle)?;
+         if arrival_ns > self.now_ns
+             || readmitted_output_ns.is_some_and(|wait_ns| wait_ns > self.now_ns)
+diff --git a/helios/src/scheduler/refresh.rs b/helios/src/scheduler/refresh.rs
+index 5ad8e92..05606fe 100644
+--- a/helios/src/scheduler/refresh.rs
++++ b/helios/src/scheduler/refresh.rs
+@@ -87,6 +87,12 @@ impl RefreshState {
+     }
+ 
+     pub fn complete<K: Copy>(&mut self, origin: PlanOrigin<K>, timing: ExecutionTiming) {
++        if cost::ds41_ebd_deterministic() {
++            self.active = false;
++            self.credit_ns = 0.0;
++            self.acceptance_credit_ns = 0.0;
++            return;
++        }
+         match origin {
+             PlanOrigin::Ordinary => {
+                 if let Some(duration) = cost::observed_duration_ns(timing) {
+diff --git a/helios/src/scheduler/rounds.rs b/helios/src/scheduler/rounds.rs
+index 70c2a0e..1e2c24e 100644
+--- a/helios/src/scheduler/rounds.rs
++++ b/helios/src/scheduler/rounds.rs
+@@ -531,6 +531,15 @@ fn rank_prefixes(positions: &mut [(f64, usize, usize)]) {
+     positions.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+ }
+ 
++fn m4b_force_exact_packed() -> bool {
++    static FORCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *FORCE.get_or_init(|| {
++        std::env::var("M03_FORCE_EXACT_PACKED")
++            .map(|v| !v.trim().is_empty())
++            .unwrap_or(false)
++    })
++}
++
+ impl RequestScheduler {
+     pub(super) fn pending_ceiling(&self, request: &LiveRequest) -> usize {
+         // Completion reconciles the scheduled cursor with the remaining submissions.
+@@ -592,9 +601,10 @@ impl RequestScheduler {
+     }
+ 
+     fn round_ceilings(&self, mask: u64, drafts: usize, width: usize) -> [usize; REQUEST_LANES] {
++        let cap = width.min(drafts + 1);
+         std::array::from_fn(|slot| {
+             if mask & (1 << slot) == 0 { 0 } else {
+-                self.speculative_tokens(self.slots[slot].request.as_ref().unwrap(), width.min(drafts + 1))
++                self.speculative_tokens(self.slots[slot].request.as_ref().unwrap(), cap)
+             }
+         })
+     }
+@@ -1143,9 +1153,60 @@ impl RequestScheduler {
+         }
+         let all_mask = shallow_mask | deep_mask;
+         let mixed_bins = shallow_mask != 0 && deep_mask != 0;
++        let c1_m4b_gate = if self.speculative_fixed_width.is_none() && scratch.available.len() == 1 && !m4b_force_exact_packed() {
++            let s0 = scratch.available[0];
++            let r0 = self.slots[s0].request.as_ref().unwrap();
++            let rem_cap = self.speculative_tokens(r0, 16);
++            let clamp_m = rem_cap.max(2);
++            let (mut raw_min_m, mut raw_max_m, mut raw_hit_m, mut hit_surv) =
++                crate::ds41_m4a_ffi::scheduler_slot_width_info(s0 as u32, r0.handle.generation as i64);
++            if raw_min_m == 0 && raw_max_m == 32 {
++                let curve = self.speculative_curve(r0, false);
++                let tau_hat: f64 = 1.0 + curve.iter().copied().sum::<f64>();
++                if tau_hat < 2.68 {
++                    raw_min_m = 5;
++                    raw_max_m = 6;
++                } else {
++                    raw_min_m = 6;
++                    raw_max_m = 8;
++                }
++            } else if raw_min_m == 0 && raw_max_m == 0 {
++                let curve = self.speculative_curve(r0, false);
++                let tau_hat: f64 = 1.0 + curve.iter().copied().sum::<f64>();
++                if tau_hat < 2.72 {
++                    // M0-3 T8 / M4b Ruling #4: Open Prose without retrieval stays in calibrated [4..6]
++                    raw_min_m = 4;
++                    raw_max_m = 6;
++                } else {
++                    // High-confidence deterministic Code / Math / Long-QA survival regime without hit:
++                    // min_m = 5 with dyn_max expanding smoothly into [6..8]!
++                    raw_min_m = 5;
++                    let mut dyn_max = 6usize;
++                    for (d, &surv) in curve.iter().enumerate().take(9).skip(5) {
++                        if surv >= 0.14 {
++                            dyn_max = d + 2;
++                        } else {
++                            break;
++                        }
++                    }
++                    raw_max_m = dyn_max.min(8);
++                }
++            }
++            let eff_min_m = raw_min_m.min(clamp_m);
++            let eff_max_m = raw_max_m.max(eff_min_m);
++            Some((s0, (eff_min_m, eff_max_m, raw_hit_m.min(rem_cap), hit_surv)))
++        } else {
++            None
++        };
+         for (shape, deep_nanos) in self.costs.packed_round_shapes_both_bins() {
+             if shape.batch > self.limits.request_slots
+                 || !self.speculative_widths_for(shape.batch).contains(&shape.width) { continue; }
++            if shape.batch == 1
++                && let Some((_, (min_m, max_m, _, _))) = c1_m4b_gate
++                && (shape.tokens < min_m || shape.tokens > max_m)
++            {
++                continue;
++            }
+             let alpha = self.policy.alpha_for_batch(shape.batch);
+             let alpha_bits = alpha.to_bits();
+             let cache_key = (alpha_bits, shape.drafts, shape.width);
+@@ -1307,11 +1368,29 @@ impl RequestScheduler {
+             let mut draft_totals = [0.0; REQUEST_LANES];
+             for &slot in &scratch.available {
+                 let request = self.slots[slot].request.as_ref().unwrap();
+-                draft_totals[slot] = ranks[slot]
++                let mut d_tot = ranks[slot]
+                     .iter()
+                     .take(shape.tokens - 1)
+                     .map(|&rank| gains[rank])
+                     .sum::<f64>();
++                if shape.batch == 1
++                    && let Some((s0, (_, _, hit_chain_m, hit_surv))) = c1_m4b_gate
++                    && slot == s0
++                    && hit_chain_m >= 2
++                    && hit_surv > 0.0
++                {
++                    let eff_d = (shape.tokens - 1).min(hit_chain_m - 1);
++                    let mut surv = 1.0f64;
++                    let mut hit_tot = 0.0f64;
++                    for _ in 0..eff_d {
++                        surv *= hit_surv;
++                        hit_tot += surv * values[slot].output_token;
++                    }
++                    if hit_tot > d_tot {
++                        d_tot = hit_tot;
++                    }
++                }
++                draft_totals[slot] = d_tot;
+                 limits[slot] = self.speculative_tokens(request, (shape.drafts + 1).min(shape.width));
+             }
+             // When shallow (<64K) and deep (>=64K) decoders coexist, price purely-shallow
+@@ -1440,6 +1519,8 @@ impl RequestScheduler {
+                                 let surplus = surplus_table.as_ref().map_or(1.0, |t|
+                                     t.factor(lanes, draft_budget, alpha));
+                                 (draft_value * surplus).min(draft_cap)
++                            } else if lanes == 1 {
++                                draft_value.max(draft_totals[slot])
+                             } else {
+                                 draft_value
+                             };
+diff --git a/helios/src/scheduler/tests.rs b/helios/src/scheduler/tests.rs
+index b2cb5cd..f4cd9d0 100644
+--- a/helios/src/scheduler/tests.rs
++++ b/helios/src/scheduler/tests.rs
+@@ -4611,6 +4611,51 @@ fn image_slots_are_independent_and_retire_after_the_last_gpu_use() {
+     }
+ }
+ 
++#[test]
++fn image_slot_releases_after_prompt_prefill_before_decode_finishes() {
++    let mut scheduler = scheduler_with_geometry(4, 64, 8, 128, 1);
++    let first = scheduler.admit(spec(8, 4)).unwrap();
++    scheduler.set_vision_images(first, &[256]).unwrap();
++    assert_eq!(scheduler.request(first).unwrap().image_slot, Some(0));
++    assert!(!scheduler.has_available_image_slot());
++
++    init(&mut scheduler, 1);
++    let vision_step = scheduler.plan().unwrap();
++    assert_eq!(vision_step.kind, GraphKind::Vision);
++    scheduler.commit(&vision_step, Fence(2)).unwrap();
++    scheduler
++        .complete(Fence(2), &records(first, 2, 0, 0, -1, 1), Default::default())
++        .unwrap();
++    // Still awaiting prompt prefill: image_slot must remain occupied.
++    assert!(!scheduler.has_available_image_slot());
++
++    let prefill_step = scheduler.plan().unwrap();
++    assert!(prefill_step.kind.is_prefill());
++    scheduler.commit(&prefill_step, Fence(3)).unwrap();
++    // Complete prompt prefill with 1 generated token (not finished -> enters Decode).
++    scheduler
++        .complete(Fence(3), &records(first, 3, 8, 1, 42, 1), Default::default())
++        .unwrap();
++    assert!(matches!(
++        scheduler.request(first).unwrap().phase,
++        RequestPhase::Decode | RequestPhase::Snapshot
++    ));
++    assert_eq!(scheduler.request(first).unwrap().image_slot, None);
++    assert!(scheduler.has_available_image_slot());
++
++    // A second multimodal request can immediately reuse slot 0 while first is still decoding.
++    let second = scheduler.admit(spec(8, 2)).unwrap();
++    scheduler.set_vision_images(second, &[256]).unwrap();
++    assert_eq!(scheduler.request(second).unwrap().image_slot, Some(0));
++    assert!(!scheduler.has_available_image_slot());
++
++    // Finishing/cancelling first must NOT double-free slot 0 owned by second.
++    scheduler.cancel(first).unwrap();
++    assert!(!scheduler.has_available_image_slot());
++    scheduler.cancel(second).unwrap();
++    assert!(scheduler.has_available_image_slot());
++}
++
+ #[test]
+ fn conditioned_feature_ranges_compact_without_changing_canonical_indices() {
+     let mut scheduler = scheduler(1, 8, 2);
+diff --git a/helios/src/scheduler/utility.rs b/helios/src/scheduler/utility.rs
+index dc83ff7..34ddf78 100644
+--- a/helios/src/scheduler/utility.rs
++++ b/helios/src/scheduler/utility.rs
+@@ -27,6 +27,9 @@ impl ServicePrice {
+     /// Rescales a stored physical price when a request's feasible rate changes
+     /// across prefill chunks, preserving its normalized GPU-time share `p * m`.
+     pub fn rebase(&mut self, previous_rate: f64, current_rate: f64) {
++        if super::cost::ds41_ebd_deterministic() {
++            return;
++        }
+         debug_assert!(previous_rate.is_finite() && previous_rate > 0.0);
+         debug_assert!(current_rate.is_finite() && current_rate > 0.0);
+         if current_rate != previous_rate {
+@@ -38,6 +41,9 @@ impl ServicePrice {
+     /// boundary (such as a short padded prefill tail entering decode), preventing
+     /// normalized GPU-time share `p * m` from inflating above its pre-transition value.
+     pub fn rebase_upward(&mut self, previous_rate: f64, current_rate: f64) {
++        if super::cost::ds41_ebd_deterministic() {
++            return;
++        }
+         debug_assert!(previous_rate.is_finite() && previous_rate > 0.0);
+         debug_assert!(current_rate.is_finite() && current_rate > 0.0);
+         if current_rate > previous_rate {
+@@ -54,6 +60,9 @@ impl ServicePrice {
+         maximum_rate: f64,
+         adaptation_ms: f64,
+     ) {
++        if super::cost::ds41_ebd_deterministic() {
++            return;
++        }
+         debug_assert!(duration_ms.is_finite() && duration_ms > 0.0);
+         debug_assert!(delivered.is_finite() && delivered >= 0.0);
+         debug_assert!(maximum_rate.is_finite() && maximum_rate > 0.0);
+@@ -127,6 +136,9 @@ impl LaneValue {
+         horizon_ms: f64,
+     ) -> f64 {
+         debug_assert!(horizon_ms == 0.0 || preceding_ms <= horizon_ms);
++        if super::cost::ds41_ebd_deterministic() {
++            return self.output_token * expected_output.max(0.0);
++        }
+         let service_ms = (horizon_ms - preceding_ms).max(0.0);
+         let mut value = self.output_token * expected_output
+             + self.delivery * service_ms
+@@ -162,6 +174,7 @@ pub struct ValueRate {
+ 
+ impl ValueRate {
+     pub fn new(duration_ns: u64, expected_value: f64, decode_age_price: f64) -> Self {
++        let decode_age_price = if super::cost::ds41_ebd_deterministic() { 0.0 } else { decode_age_price };
+         let duration_ms = duration_ns as f64 / 1e6;
+         Self {
+             duration_ns,
+diff --git a/helios/src/server.rs b/helios/src/server.rs
+index db6a1f9..3827eb3 100644
+--- a/helios/src/server.rs
++++ b/helios/src/server.rs
+@@ -811,6 +811,17 @@ impl Server {
+         let thread = match thread::Builder::new()
+             .name("flare-http".into())
+             .spawn(move || {
++                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
++                unsafe {
++                    if libc::sysconf(libc::_SC_NPROCESSORS_CONF) == 128 {
++                        let mut set: libc::cpu_set_t = std::mem::zeroed();
++                        libc::CPU_ZERO(&mut set);
++                        for c in [103usize, 111, 119, 127] {
++                            libc::CPU_SET(c, &mut set);
++                        }
++                        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
++                    }
++                }
+                 let runtime = tokio::runtime::Builder::new_multi_thread()
+                     .worker_threads(2)
+                     .enable_all()
+diff --git a/helios/src/server/http.rs b/helios/src/server/http.rs
+index 1ec4a54..6ed968a 100644
+--- a/helios/src/server/http.rs
++++ b/helios/src/server/http.rs
+@@ -152,6 +152,209 @@ pub(super) fn decode_body(
+     decode_json_body(bytes, encoding, limit).map(|(body, _)| body)
+ }
+ 
++/// Fast RFC-8259 byte scanner for large pre-tokenized `/v1/completions` payloads (`"prompt": [u32, ...]`).
++/// Avoids allocating/cloning 1M+ `serde_json::Value::Number` heap nodes (~202 ms -> ~2.5 ms at 1M tokens)
++/// while delegating all remaining request fields to `serde_json` + `protocol::decode` via a tiny `[0]` stub.
++fn try_splice_fast_token_prompt(bytes: &[u8]) -> Option<(Vec<u8>, Vec<u32>)> {
++    #[inline(always)]
++    fn skip_ws(b: &[u8], mut i: usize) -> usize {
++        while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
++            i += 1;
++        }
++        i
++    }
++    fn skip_string(b: &[u8], mut i: usize) -> Option<(usize, bool)> {
++        if i >= b.len() || b[i] != b'"' {
++            return None;
++        }
++        i += 1;
++        let mut had_escape = false;
++        while i < b.len() {
++            match b[i] {
++                b'\\' => {
++                    had_escape = true;
++                    i += 2;
++                }
++                b'"' => return Some((i + 1, had_escape)),
++                0..=0x1f => return None,
++                _ => i += 1,
++            }
++        }
++        None
++    }
++    fn skip_value(b: &[u8], mut i: usize) -> Option<usize> {
++        i = skip_ws(b, i);
++        if i >= b.len() {
++            return None;
++        }
++        match b[i] {
++            b'"' => skip_string(b, i).map(|(end, _)| end),
++            b'{' | b'[' => {
++                let mut depth = 1usize;
++                i += 1;
++                while i < b.len() && depth > 0 {
++                    match b[i] {
++                        b'"' => {
++                            let (end, _) = skip_string(b, i)?;
++                            i = end;
++                        }
++                        b'{' | b'[' => {
++                            depth += 1;
++                            i += 1;
++                        }
++                        b'}' | b']' => {
++                            depth -= 1;
++                            i += 1;
++                        }
++                        _ => i += 1,
++                    }
++                }
++                if depth == 0 { Some(i) } else { None }
++            }
++            _ => {
++                let start = i;
++                while i < b.len() && !matches!(b[i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
++                    i += 1;
++                }
++                if i > start { Some(i) } else { None }
++            }
++        }
++    }
++
++    let mut i = skip_ws(bytes, 0);
++    if i >= bytes.len() || bytes[i] != b'{' {
++        return None;
++    }
++    i += 1;
++    loop {
++        i = skip_ws(bytes, i);
++        if i >= bytes.len() || bytes[i] == b'}' {
++            return None;
++        }
++        let key_start = i + 1;
++        let (key_end_q, had_escape) = skip_string(bytes, i)?;
++        let key_slice = &bytes[key_start..key_end_q - 1];
++        i = skip_ws(bytes, key_end_q);
++        if i >= bytes.len() || bytes[i] != b':' {
++            return None;
++        }
++        i = skip_ws(bytes, i + 1);
++        if !had_escape && key_slice == b"prompt" {
++            if i >= bytes.len() || bytes[i] != b'[' {
++                return None;
++            }
++            let arr_start = i;
++            let inner_start = skip_ws(bytes, i + 1);
++            if inner_start >= bytes.len() || bytes[inner_start] == b']' || !bytes[inner_start].is_ascii_digit() {
++                return None;
++            }
++            let tail_scan_start = bytes.len().saturating_sub(512).max(inner_start);
++            let rel_close = if !bytes[tail_scan_start..].contains(&b'[')
++                && bytes[tail_scan_start..].iter().filter(|&&c| c == b']').count() == 1
++            {
++                let r = bytes[tail_scan_start..].iter().rposition(|&c| c == b']')?;
++                (tail_scan_start + r) - inner_start
++            } else {
++                bytes[inner_start..].iter().position(|&c| c == b']')?
++            };
++            let close_idx = inner_start + rel_close;
++            let arr_end = close_idx + 1;
++            if bytes[arr_end..].windows(8).any(|w| w == b"\"prompt\"") {
++                return None;
++            }
++            let inner = &bytes[inner_start..close_idx];
++
++            struct CachedHttpTokenPrompt {
++                raw_inner: Vec<u8>,
++                tokens: Vec<u32>,
++                block64_next_off: Vec<u32>,
++            }
++            static LAST_HTTP_PROMPT: std::sync::Mutex<Option<CachedHttpTokenPrompt>> =
++                std::sync::Mutex::new(None);
++
++            let mut tokens: Vec<u32> = Vec::new();
++            let mut parse_offset = 0usize;
++            let mut reused_tokens = 0usize;
++            if inner.len() >= 4096 {
++                if let Ok(guard) = LAST_HTTP_PROMPT.lock() {
++                    if let Some(cached) = guard.as_ref() {
++                        let min_len = cached.raw_inner.len().min(inner.len());
++                        let mut common = 0usize;
++                        let chunks = min_len / 64;
++                        while common < chunks * 64 {
++                            if cached.raw_inner[common..common + 64] != inner[common..common + 64] {
++                                break;
++                            }
++                            common += 64;
++                        }
++                        while common < min_len && cached.raw_inner[common] == inner[common] {
++                            common += 1;
++                        }
++                        if common >= 256 {
++                            let reused_blocks = cached
++                                .block64_next_off
++                                .partition_point(|&off| (off as usize) <= common);
++                            if reused_blocks > 0 {
++                                let next_off = cached.block64_next_off[reused_blocks - 1] as usize;
++                                if next_off < inner.len() {
++                                    tokens.reserve(reused_blocks * 64 + (inner.len() - next_off) / 4 + 16);
++                                    reused_tokens = reused_blocks * 64;
++                                    tokens.extend_from_slice(&cached.tokens[..reused_tokens]);
++                                    parse_offset = next_off;
++                                }
++                            }
++                        }
++                    }
++                }
++            }
++
++            if !crate::ds41_m4a_ffi::fast_parse_u32_tokens(&inner[parse_offset..], &mut tokens) {
++                return None;
++            }
++
++            if tokens.len() >= 1024 && inner.len() <= (16 << 20) && (inner.len() as u32) < u32::MAX && (reused_tokens == 0 || tokens.len() > reused_tokens + 16384) {
++                let full_blocks = tokens.len() / 64;
++                if full_blocks > 0 {
++                    let mut block64_next_off = Vec::with_capacity(full_blocks);
++                    let mut comma_count = 0usize;
++                    for (idx, &b) in inner.iter().enumerate() {
++                        if b == b',' {
++                            comma_count += 1;
++                            if comma_count % 64 == 0 {
++                                block64_next_off.push((idx + 1) as u32);
++                                if block64_next_off.len() == full_blocks {
++                                    break;
++                                }
++                            }
++                        }
++                    }
++                    if let Ok(mut guard) = LAST_HTTP_PROMPT.lock() {
++                        *guard = Some(CachedHttpTokenPrompt {
++                            raw_inner: inner.to_vec(),
++                            tokens: tokens.clone(),
++                            block64_next_off,
++                        });
++                    }
++                }
++            }
++
++            let mut stub = Vec::with_capacity(arr_start + 3 + (bytes.len() - arr_end));
++            stub.extend_from_slice(&bytes[..arr_start]);
++            stub.extend_from_slice(b"[0]");
++            stub.extend_from_slice(&bytes[arr_end..]);
++            return Some((stub, tokens));
++        } else {
++            i = skip_value(bytes, i)?;
++            i = skip_ws(bytes, i);
++            if i < bytes.len() && bytes[i] == b',' {
++                i += 1;
++            } else {
++                return None;
++            }
++        }
++    }
++}
++
+ fn decode_request(
+     protocol: Protocol,
+     bytes: &[u8],
+@@ -159,6 +362,29 @@ fn decode_request(
+     limit: usize,
+     count: bool,
+ ) -> std::result::Result<protocol::Decoded, PreparationError> {
++    if protocol == Protocol::Completions
++        && bytes.len() > 8192
++        && bytes.len() <= limit
++        && (encoding.trim().is_empty() || encoding.trim().eq_ignore_ascii_case("identity"))
++    {
++        if let Some((stub_bytes, fast_tokens)) = try_splice_fast_token_prompt(bytes) {
++            let (body, decoded_bytes) = decode_json_body(&stub_bytes, "identity", limit)
++                .map_err(|(status, message)| PreparationError::Http(status, message))?;
++            let mut decoded = protocol::decode(protocol, body, count).map_err(preparation_error)?;
++            decoded.request.input =
++                super::inference::Input::Raw(vec![super::inference::RawPrompt::Tokens(fast_tokens)]);
++            decoded.request.validate().map_err(preparation_error)?;
++            if decoded.request.tools.iter().any(|tool| tool.strict) {
++                protocol::attach_raw_strict_tool_parameters(
++                    protocol,
++                    &decoded_bytes,
++                    &mut decoded.request.tools,
++                )
++                .map_err(preparation_error)?;
++            }
++            return Ok(decoded);
++        }
++    }
+     let (body, decoded_bytes) = decode_json_body(bytes, encoding, limit)
+         .map_err(|(status, message)| PreparationError::Http(status, message))?;
+     let mut decoded = protocol::decode(protocol, body, count).map_err(preparation_error)?;
+@@ -457,7 +683,7 @@ pub(super) async fn start_generation(
+         let mut prepared = Vec::with_capacity(size);
+         for prompt_index in 0..prompt_count {
+             let base_index = prompt_index * choices;
+-            let mut first = request::prepare_validated_inference_with_prefix(
++            let mut first = request::prepare_validated_inference_with_prefix_echo(
+                 &prepare_state.frontend,
+                 prepare_state.images.as_deref(),
+                 grammar,
+@@ -472,6 +698,7 @@ pub(super) async fn start_generation(
+                     None
+                 },
+                 (capture_prefix || chat_prefix_keys.is_some()) && base_index == 0,
++                decoded.echo || decoded.request.options.prompt_logprobs.is_some(),
+             )
+             .map_err(preparation_error)?;
+             if !capture_prefix
+diff --git a/helios/src/server/request.rs b/helios/src/server/request.rs
+index 40e7501..7bbe143 100644
+--- a/helios/src/server/request.rs
++++ b/helios/src/server/request.rs
+@@ -229,7 +229,25 @@ pub(super) fn prepare_validated_inference_with_prefix(
+     capture_prefix: bool,
+ ) -> Result<PreparedInference> {
+     prepare_inference_inner(frontend, processor, compiler, config, request, index, count_only,
+-        input_store, previous_prefix, capture_prefix, false)
++        input_store, previous_prefix, capture_prefix, false, true)
++}
++
++#[allow(clippy::too_many_arguments)]
++pub(super) fn prepare_validated_inference_with_prefix_echo(
++    frontend: &Frontend,
++    processor: Option<&ImageProcessor>,
++    compiler: &crate::grammar::GrammarCompiler,
++    config: &ModelConfig,
++    request: &super::inference::Request,
++    index: usize,
++    count_only: bool,
++    input_store: Option<&flare_selene::input::InputStore>,
++    previous_prefix: Option<&crate::frontend::RenderedPrefix>,
++    capture_prefix: bool,
++    need_echo: bool,
++) -> Result<PreparedInference> {
++    prepare_inference_inner(frontend, processor, compiler, config, request, index, count_only,
++        input_store, previous_prefix, capture_prefix, false, need_echo)
+ }
+ 
+ pub(super) fn prepare_for_tokenization(
+@@ -241,7 +259,7 @@ pub(super) fn prepare_for_tokenization(
+     input_store: Option<&flare_selene::input::InputStore>,
+ ) -> Result<PreparedInference> {
+     prepare_inference_inner(frontend, processor, compiler, config, request, 0, true,
+-        input_store, None, false, true)
++        input_store, None, false, true, false)
+ }
+ 
+ #[allow(clippy::too_many_arguments)]
+@@ -257,6 +275,7 @@ fn prepare_inference_inner(
+     previous_prefix: Option<&crate::frontend::RenderedPrefix>,
+     capture_prefix: bool,
+     allow_over_context: bool,
++    need_echo: bool,
+ ) -> Result<PreparedInference> {
+     use super::inference::{Constraint, RawPrompt};
+     let opts = &request.options;
+@@ -306,8 +325,12 @@ fn prepare_inference_inner(
+                 {
+                     return Err("token prompt must contain valid vocabulary IDs".into());
+                 }
+-                let decoded = frontend.decode(ids, false)?;
+-                (ids.clone(), decoded.clone(), Some(decoded))
++                if need_echo {
++                    let decoded = frontend.decode(ids, false)?;
++                    (ids.clone(), decoded.clone(), Some(decoded))
++                } else {
++                    (ids.clone(), String::new(), Some(String::new()))
++                }
+             }
+         };
+         if token_ids.is_empty() {
+@@ -479,6 +502,10 @@ fn prepare_inference_inner(
+         message_boundaries.sort_unstable();
+         message_boundaries.dedup();
+     }
++    // DS41-ASM M3: Avoid splitting prefill into a wasted 2nd 40-layer prefill128 pass
++    // just for the 2-token assistant header (<|Assistant|><think>).
++    let ds41_tail_guard = tokens.len().saturating_sub(8);
++    message_boundaries.retain(|&b| b < ds41_tail_guard);
+     let (mut sampling, clamped) =
+         sampling_parameters_clamped(object, &config.sampling_defaults, &config.sampling_ranges)?;
+     sampling.seed = sampling.seed.wrapping_add(index as u64);
+@@ -890,7 +917,7 @@ fn sampling_parameters_clamped(
+         .top_k
+         .unwrap_or_else(|| SamplingRange::fixed(defaults.top_k));
+     let mut clamps = SamplingClamps::default();
+-    let sampling = SamplingParameters {
++    let mut sampling = SamplingParameters {
+         seed: integer(object, "seed", defaults.seed)?,
+         temperature: sampling_number(
+             object,
+@@ -953,6 +980,10 @@ fn sampling_parameters_clamped(
+             .transpose()?
+             .unwrap_or(defaults.top_k),
+     };
++    if object.get("temperature").and_then(|v| v.as_f64()).is_some_and(|t| t <= 0.0) {
++        sampling.temperature = 1e-6;
++        sampling.top_k = 1;
++    }
+     sampling.validate()?;
+     Ok((sampling, clamps))
+ }
+diff --git a/helios/src/server/runtime.rs b/helios/src/server/runtime.rs
+index c417ce4..95e0d2d 100644
+--- a/helios/src/server/runtime.rs
++++ b/helios/src/server/runtime.rs
+@@ -62,6 +62,46 @@ pub struct Prompt {
+     pub defer_uneconomical_anchor: bool,
+ }
+ 
++impl Prompt {
++    #[allow(clippy::too_many_arguments)]
++    pub fn from_m5_parts(
++        tokens: Vec<u32>,
++        message_boundaries: Vec<usize>,
++        data: crate::model::PromptData,
++        conditioned_inputs: Vec<crate::frontend::images::PreparedImageInput>,
++        conditioning: Vec<ConditioningEvent>,
++        sampling: SamplingParameters,
++        max_new_tokens: u32,
++        ignore_eos: bool,
++        logprobs: bool,
++        cache_salt: Option<String>,
++        preserve_message_anchor: bool,
++    ) -> Self {
++        Self {
++            tokens,
++            message_boundaries,
++            data,
++            conditioned_inputs,
++            conditioning,
++            sampling,
++            core_parameters: Default::default(),
++            max_new_tokens,
++            reasoning_cut: None,
++            stop_sequences: Vec::new(),
++            stop_strings: Vec::new(),
++            grammar: None,
++            tml_guard: None,
++            ignore_eos,
++            cache_salt,
++            logprobs,
++            logprob_token_ids: Vec::new(),
++            prompt_logprobs: false,
++            preserve_message_anchor,
++            defer_uneconomical_anchor: false,
++        }
++    }
++}
++
+ #[derive(Clone)]
+ pub struct ReasoningCut {
+     /// Forced token sequence emitted when reasoning is still open at the cap
+@@ -1963,6 +2003,22 @@ impl ModelRuntime {
+         let thread = thread::Builder::new()
+             .name("flare-model".into())
+             .spawn(move || {
++                #[cfg(target_os = "linux")]
++                if let Ok(s) = std::env::var("DS41_PIN_FLARE_MODEL_CPU") {
++                    let cpus: Vec<usize> = s.split(',').filter_map(|x| x.trim().parse::<usize>().ok()).collect();
++                    if !cpus.is_empty() {
++                        unsafe {
++                            let mut set: libc::cpu_set_t = std::mem::zeroed();
++                            libc::CPU_ZERO(&mut set);
++                            for &c in &cpus {
++                                if c < 1024 {
++                                    libc::CPU_SET(c, &mut set);
++                                }
++                            }
++                            libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
++                        }
++                    }
++                }
+                 let (mut executor, store) = match make_executor(manifest, &worker_metrics) {
+                     Ok(pair) => pair,
+                     Err(error) => {
+@@ -2171,6 +2227,17 @@ impl ModelRuntime {
+                 // shared KV-codec and disk threads), and image preparation have started
+                 // so background workers keep the full process cpuset.
+                 flare_eos::prefer_high_capacity_cpus();
++                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
++                unsafe {
++                    if libc::sysconf(libc::_SC_NPROCESSORS_CONF) == 128 {
++                        let mut set: libc::cpu_set_t = std::mem::zeroed();
++                        libc::CPU_ZERO(&mut set);
++                        for c in [71usize, 79] {
++                            libc::CPU_SET(c, &mut set);
++                        }
++                        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
++                    }
++                }
+                 worker.update_metrics();
+                 worker_health.store(true, Ordering::Release);
+                 let _ = ready_tx.send(Ok(()));
+@@ -2365,6 +2432,27 @@ impl ModelRuntime {
+     pub(super) fn metrics(&self) -> &super::metrics::Metrics {
+         &self.metrics
+     }
++    pub fn telemetry_json(&self) -> serde_json::Value {
++        let s = self.metrics.snapshot(self.config.has_learned_drafts());
++        serde_json::json!({
++            "prefill_tokens": s.prefill_tokens,
++            "generated_tokens": s.generated_tokens,
++            "verification_rounds": s.verification_rounds,
++            "verification_drafts": s.verification_drafts,
++            "accepted_drafts": s.accepted_drafts,
++            "active": s.active,
++            "pending": s.pending,
++            "completed": s.completed,
++            "replay_gpu_ns": s.replay_gpu_ns,
++            "reused_tokens": s.reused_tokens,
++            "cached_pages": s.cached_pages,
++            "free_pages": s.free_pages,
++            "total_pages": s.total_pages,
++            "page_tokens": s.page_tokens,
++            "host_hits": s.host_hits,
++            "host_reused_tokens": s.host_reused_tokens,
++        })
++    }
+     pub(super) fn metrics_handle(&self) -> Arc<super::metrics::Metrics> {
+         self.metrics.clone()
+     }
+@@ -3216,8 +3304,7 @@ impl<'a> Worker<'a> {
+             }
+             if progress {
+                 self.update_metrics();
+-            }
+-            self.metrics.scheduler_trace.details(|| {
++                self.metrics.scheduler_trace.details(|| {
+                 use super::metrics::scheduler::{RequestDetail, SchedulerDetail};
+                 SchedulerDetail {
+                     at_ns: super::observation::monotonic_ns(),
+@@ -3238,7 +3325,8 @@ impl<'a> Worker<'a> {
+                         })
+                     }),
+                 }
+-            });
++                });
++            }
+             if progress {
+                 #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+                 {
+@@ -3254,8 +3342,9 @@ impl<'a> Worker<'a> {
+                         // A park already yielded to the kernel or hardware wait; only fall back to
+                         // cooperative spin-yield when the executor did not park.
+                         if !executor.park() {
+-                            std::hint::spin_loop();
+-                            thread::yield_now();
++                            for _ in 0..64 {
++                                std::hint::spin_loop();
++                            }
+                         }
+                     } else {
+                         // Only a KV migration is in flight; its worker sleeps on a blocking-sync

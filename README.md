@@ -101,6 +101,18 @@ cargo build --release --manifest-path rust_gateway/Cargo.toml
 env -i PATH="" LD_LIBRARY_PATH="$PWD/build:/usr/local/cuda/lib64:/usr/lib/x86_64-linux-gnu" \
   ./rust_gateway/target/release/ds41-asm-server --self-check --model-dir /path/to/DeepSeek-V4.1-Flash
 ./rust_gateway/target/release/ds41-asm-server --bench-inc-tok --model-dir /path/to/DeepSeek-V4.1-Flash
+
+# 8. 端到端宿主桥接后端 (libds41_rt_backend.so)、0-ULP s2b 专家池打包、51 图统一核心导出与生产服务启动
+#    详细说明见 host_integration/README.md（已有 hyperflare-inference/recipes 环境可跳过 setup_upstream_env.sh）
+bash host_integration/scripts/setup_upstream_env.sh && source .upstream_env/env.sh
+bash host_integration/scripts/build_backend.sh
+DS41_MODEL_DIR=/path/to/DeepSeek-V4.1-Flash DS41_OUT_DIRS=/path/to/pools/s2b \
+  bash host_integration/scripts/pack_s2b_experts.sh
+DS41_MODEL_DIR=/path/to/DeepSeek-V4.1-Flash DS41_EXPORT_DIR=/path/to/cores/m5_vl_core \
+  bash host_integration/scripts/export_m5_vl_core.sh
+DS41_MODEL_DIR=/path/to/DeepSeek-V4.1-Flash DS41_CORE=/path/to/cores/m5_vl_core \
+  DS41_POOL=/path/to/pools/s2b/manifest.json PORT=8000 \
+  bash host_integration/scripts/run_ds41_asm_server.sh
 ```
 
 ---
@@ -165,7 +177,7 @@ flowchart TD
 
 ```text
 DS41-ASM/
-├── CMakeLists.txt                       # 构建 libds41_asm.so 与测试集 (-gencode arch=compute_120a,code=sm_120a + Zen 4 AVX-512)
+├── CMakeLists.txt                       # 构建 libds41_asm.so、独立 {k2,k3,k6}.sm_120a.cubin 与测试集 (-gencode arch=compute_120a,code=sm_120a + Zen 4 AVX-512)
 ├── README.md                            # 项目主页说明（默认简体中文）
 ├── README_EN.md                         # 项目英文版说明（English README）
 ├── include/
@@ -202,7 +214,12 @@ DS41-ASM/
 ├── rust_gateway/                        # M5 纯 Rust AOT 零工具链增量网关 (ds41-asm-server)
 │   ├── Cargo.toml / build.rs            # 单二进制构建配置（零 Python/Cargo 运行期依赖）
 │   └── src/                             # main / server / inc_tokenizer (blake3 O(dN)) / dsml_stream / vision_sentinel (248-bit 0xFE) / radix_prefix / ffi / metrics
-├── tools/                               # 屋顶求解器、T13 校验器、T8 校准器 (calibrate_confidence_and_probe.py) 与宿主图钩子
+├── host_integration/                    # 端到端 CUDA Graph 捕获注入与 C-ABI 运行时后端 (libds41_rt_backend.so)
+│   ├── crates/                          # ds41-rt-backend (C-ABI 驱动) / xflare-cpu (8-NUMA + MWAITX + s2b 打包器) / xflare-runtime
+│   ├── csrc/ & python/                  # xflare_hybrid_ops.cu 与 xflare_recipes 图内融合钩子 (K2/K3/K6 + Op-2A/2B/2C + 43L TopKSum)
+│   ├── patches/ & profiles/             # helios-ds41-asm.patch (零轮询等待 + cubin 热加载 + 1xM* 门控) 与 40L 热槽种子
+│   └── scripts/ & tools/                # 一键上游环境初始化、全量编译、s2b 打包、m5_vl_core/m4b_unified_core 导图与 PATH="" 启动脚本
+├── tools/                               # 屋顶求解器、T13 校验器、T8 校准器、256->1M 曲线测速器与 M0–M5 全套真机门禁验证脚本
 ├── bench/                               # 非合成 ("synthetic": false) 全量脱敏真机实测 JSON（M0-3、M1、M2、M3/M3.2、M4a、M4b 与 M5）
 └── docs/                                # 15 份核心架构规范、跨机迁移指南、执行交接门禁与 M0–M5 里程碑实机验证报告
 ```
@@ -227,7 +244,7 @@ DS41-ASM/
 
 | 里程碑验证报告 | 脱敏真机实测数据 (`"synthetic": false`) | 核心架构与施工门禁规范 |
 | :--- | :--- | :--- |
-| [14 · M5 终版实机验证报告 (纯 Rust AOT 网关 / 1M+256 0.95ms / 32L ViT / 8/8 PASS ✅)](docs/14-M5-FINAL-VERIFICATION-REPORT.md) | [M5 实测 JSON](bench/m5_empirical_results.json) / [256→1M 连续曲线 JSON](bench/m5_context_prefill_decode_curves.json) | [15 · 跨机型迁移与硬件重标定指南](docs/15-PORTING-AND-HARDWARE-RECALIBRATION.md) |
+| [14 · M5 终版实机验证报告 (纯 Rust AOT 网关 / 1M+256 0.95ms / 32L ViT / 8/8 PASS ✅)](docs/14-M5-FINAL-VERIFICATION-REPORT.md) | [M5 实测 JSON](bench/m5_empirical_results.json) / [256→1M 连续曲线 JSON](bench/m5_context_prefill_decode_curves.json) | [host_integration · 端到端导图与后端构建指南](host_integration/README.md) / [15 · 跨机型迁移指南](docs/15-PORTING-AND-HARDWARE-RECALIBRATION.md) |
 | [13 · M4b 实机验证报告 (三源无损草稿 / 1M Agent 268 tok/s / 7 项清账)](docs/13-M4B-VERIFICATION-REPORT.md) | [M4b 三源消融、`nsys`、浸泡与五大域实测 JSON](bench/m4b_empirical_results.json) | [08 · M1→M5 执行交接与审核门禁规范](docs/08-EXECUTION-HANDOFF-AND-REVIEW-GATES.md) |
 | [12 · M4a 实机验证报告 (配对 A/B PASS / 步间重标定闭环)](docs/12-M4A-VERIFICATION-REPORT.md) | [M4a 统一核心、`v0.6.0` 配对 A/B 与确定性 JSON](bench/m4a_empirical_results.json) | [01 · 屋顶方程、`S=63` 显存表与 OS/BIOS](docs/01-ROOFLINE-AND-MEMORY-MAP.md) |
 | [11 · M3 / M3.2 实机验证报告](docs/11-M3-VERIFICATION-REPORT.md) / [10 · M2 实机验证报告](docs/10-M2-VERIFICATION-REPORT.md) | [M3/M3.2 JSON](bench/m3_empirical_results.json) / [M2 JSON](bench/m2_empirical_results.json) | [02 · `890 B/tok` FP4 KV、`0-ULP` 与金字塔尾窗](docs/02-DEEPINFER-FP4-KV-AND-PRECISION.md) |

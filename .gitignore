@@ -3,6 +3,8 @@ build/
 target/
 out/
 dist/
+__pycache__/
+*.pyc
 *.o
 *.obj
 *.so
@@ -13,6 +15,8 @@ dist/
 *.cubin
 *.fatbin
 *.ptx.tmp
+host_integration/helios/
+host_integration/ext_build/
 
 # IDE & Editor
 .vscode/

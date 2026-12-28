@@ -77,6 +77,36 @@ target_link_libraries(ds41_asm PUBLIC
     dl
 )
 
+# ---- Standalone SM120a .cubin Images Hot-Loaded by Host CUDA-Graph Runtime ----
+set(DS41_STANDALONE_CUBINS)
+foreach(DS41_CUBIN_SRC
+    k2_fp4_mla_stream_topk
+    k3_invrope_woa_wob_post
+    k6_tridraft_funnel_specinfer
+)
+    set(DS41_CUBIN_OUT "${CMAKE_CURRENT_BINARY_DIR}/${DS41_CUBIN_SRC}.sm_120a.cubin")
+    add_custom_command(
+        OUTPUT "${DS41_CUBIN_OUT}"
+        COMMAND "${CMAKE_CUDA_COMPILER}"
+            -O3
+            --use_fast_math
+            --expt-relaxed-constexpr
+            -std=c++17
+            ${DS41_CUDA_GENCODE}
+            -cubin
+            "-I${CMAKE_CURRENT_SOURCE_DIR}/include"
+            "${CMAKE_CURRENT_SOURCE_DIR}/kernels_sm120/${DS41_CUBIN_SRC}.cu"
+            -o "${DS41_CUBIN_OUT}"
+        DEPENDS
+            "${CMAKE_CURRENT_SOURCE_DIR}/kernels_sm120/${DS41_CUBIN_SRC}.cu"
+            "${CMAKE_CURRENT_SOURCE_DIR}/include/ds41_asm_abi.h"
+        COMMENT "Compiling standalone SM120a cubin ${DS41_CUBIN_SRC}.sm_120a.cubin"
+        VERBATIM
+    )
+    list(APPEND DS41_STANDALONE_CUBINS "${DS41_CUBIN_OUT}")
+endforeach()
+add_custom_target(ds41_sm120a_cubins ALL DEPENDS ${DS41_STANDALONE_CUBINS})
+
 # ---- M1 Verification & Benchmark Binaries ----
 add_executable(test_m1_vram_layout tests/test_m1_vram_layout.cpp)
 target_compile_options(test_m1_vram_layout PRIVATE ${DS41_CXX_FLAGS})

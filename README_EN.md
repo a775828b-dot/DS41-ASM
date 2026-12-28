@@ -101,6 +101,18 @@ cargo build --release --manifest-path rust_gateway/Cargo.toml
 env -i PATH="" LD_LIBRARY_PATH="$PWD/build:/usr/local/cuda/lib64:/usr/lib/x86_64-linux-gnu" \
   ./rust_gateway/target/release/ds41-asm-server --self-check --model-dir /path/to/DeepSeek-V4.1-Flash
 ./rust_gateway/target/release/ds41-asm-server --bench-inc-tok --model-dir /path/to/DeepSeek-V4.1-Flash
+
+# 8. End-to-end host runtime backend (libds41_rt_backend.so), 0-ULP s2b packing, 51-graph Core export & production launch
+#    See host_integration/README.md (skip setup_upstream_env.sh if hyperflare-inference/recipes venv already exists)
+bash host_integration/scripts/setup_upstream_env.sh && source .upstream_env/env.sh
+bash host_integration/scripts/build_backend.sh
+DS41_MODEL_DIR=/path/to/DeepSeek-V4.1-Flash DS41_OUT_DIRS=/path/to/pools/s2b \
+  bash host_integration/scripts/pack_s2b_experts.sh
+DS41_MODEL_DIR=/path/to/DeepSeek-V4.1-Flash DS41_EXPORT_DIR=/path/to/cores/m5_vl_core \
+  bash host_integration/scripts/export_m5_vl_core.sh
+DS41_MODEL_DIR=/path/to/DeepSeek-V4.1-Flash DS41_CORE=/path/to/cores/m5_vl_core \
+  DS41_POOL=/path/to/pools/s2b/manifest.json PORT=8000 \
+  bash host_integration/scripts/run_ds41_asm_server.sh
 ```
 
 ---
@@ -165,7 +177,7 @@ flowchart TD
 
 ```text
 DS41-ASM/
-├── CMakeLists.txt                       # Builds libds41_asm.so & test binaries (-gencode arch=compute_120a,code=sm_120a + Zen 4 AVX-512)
+├── CMakeLists.txt                       # Builds libds41_asm.so, standalone {k2,k3,k6}.sm_120a.cubin & test binaries (-gencode arch=compute_120a,code=sm_120a + Zen 4 AVX-512)
 ├── README.md                            # Default Chinese README (简体中文)
 ├── README_EN.md                         # English README
 ├── include/
@@ -202,7 +214,12 @@ DS41-ASM/
 ├── rust_gateway/                        # M5 pure-Rust AOT zero-toolchain incremental gateway (ds41-asm-server)
 │   ├── Cargo.toml / build.rs            # Single-binary build (zero Python/Cargo runtime dependencies)
 │   └── src/                             # main / server / inc_tokenizer (blake3 O(dN)) / dsml_stream / vision_sentinel (248-bit 0xFE) / radix_prefix / ffi / metrics
-├── tools/                               # Roofline solver, T13 verifier, T8 calibrator (calibrate_confidence_and_probe.py) & host graph hooks
+├── host_integration/                    # End-to-end CUDA Graph capture hooks & C-ABI runtime backend (libds41_rt_backend.so)
+│   ├── crates/                          # ds41-rt-backend (C-ABI driver) / xflare-cpu (8-NUMA + MWAITX + s2b packer) / xflare-runtime
+│   ├── csrc/ & python/                  # xflare_hybrid_ops.cu & xflare_recipes graph fusion hooks (K2/K3/K6 + Op-2A/2B/2C + 43L TopKSum)
+│   ├── patches/ & profiles/             # helios-ds41-asm.patch (zero-polling sync + cubin hot-loader + 1xM* gate) & 40L hot-seed JSON
+│   └── scripts/ & tools/                # One-command upstream setup, backend build, s2b packing, m5_vl_core/m4b_unified_core export & PATH="" launcher
+├── tools/                               # Roofline solver, T13 verifier, T8 calibrator, 256->1M curve bench & M0–M5 hardware gate verification scripts
 ├── bench/                               # Non-synthetic ("synthetic": false) sanitized hardware JSONs (M0-3, M1, M2, M3/M3.2, M4a, M4b & M5)
 └── docs/                                # 15 architecture specs, porting guide, handoff gates, and M0–M5 milestone verification reports
 ```
@@ -227,7 +244,7 @@ DS41-ASM/
 
 | Milestone Reports | Empirical Data (`"synthetic": false`) | Architecture & Specs |
 | :--- | :--- | :--- |
-| [14 · M5 Final Verification Report (Pure-Rust AOT Gateway / 1M+256 0.95ms / 32L ViT / 8/8 PASS ✅)](docs/14-M5-FINAL-VERIFICATION-REPORT.md) | [M5 Empirical JSON](bench/m5_empirical_results.json) / [256→1M Curves JSON](bench/m5_context_prefill_decode_curves.json) | [15 · Porting & Hardware Recalibration Guide](docs/15-PORTING-AND-HARDWARE-RECALIBRATION.md) |
+| [14 · M5 Final Verification Report (Pure-Rust AOT Gateway / 1M+256 0.95ms / 32L ViT / 8/8 PASS ✅)](docs/14-M5-FINAL-VERIFICATION-REPORT.md) | [M5 Empirical JSON](bench/m5_empirical_results.json) / [256→1M Curves JSON](bench/m5_context_prefill_decode_curves.json) | [host_integration · End-to-End Export & Backend Guide](host_integration/README.md) / [15 · Porting Guide](docs/15-PORTING-AND-HARDWARE-RECALIBRATION.md) |
 | [13 · M4b Verification Report (Tri-Source Draft / 1M Agent 268 tok/s / 7-Item Closure)](docs/13-M4B-VERIFICATION-REPORT.md) | [M4b Ablation, `nsys`, Soak & 5-Domain Empirical JSON](bench/m4b_empirical_results.json) | [08 · M1→M5 Handoff & Review Gates](docs/08-EXECUTION-HANDOFF-AND-REVIEW-GATES.md) |
 | [12 · M4a Verification Report (Paired A/B PASS / Roofline Recalibrated)](docs/12-M4A-VERIFICATION-REPORT.md) | [M4a Unified Core, `v0.6.0` Paired A/B & Determinism JSON](bench/m4a_empirical_results.json) | [01 · Roofline, `S=63` VRAM Map & OS/BIOS](docs/01-ROOFLINE-AND-MEMORY-MAP.md) |
 | [11 · M3 / M3.2 Verification Report](docs/11-M3-VERIFICATION-REPORT.md) / [10 · M2 Verification Report](docs/10-M2-VERIFICATION-REPORT.md) | [M3/M3.2 JSON](bench/m3_empirical_results.json) / [M2 JSON](bench/m2_empirical_results.json) | [02 · `890 B/tok` FP4 KV, `0-ULP` & Pyramid](docs/02-DEEPINFER-FP4-KV-AND-PRECISION.md) |
