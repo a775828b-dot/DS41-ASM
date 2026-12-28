@@ -6,7 +6,7 @@
 
 Steady-state inference is driven by a custom `SM120a` PTX + dual-socket Zen 4 `AVX-512` `8-NUMA` engine (`libds41_asm.so`) running [DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai) at lossless `0-ULP` weight precision and exact causal pyramid tail across GPU GDDR7, host DDR5, Optane `io_uring`, and `4× PCIe 5.0 NVMe`, served end-to-end by the pure-Rust AOT zero-toolchain incremental gateway **`ds41-asm-server`** (`rust_gateway/`, cold-booting under `env -i PATH=""` for OpenAI `/v1/chat/completions` and `/v1/responses`).
 
-Milestone **`M0–M5` Complete & Sealed ✅ (`M5` Pure-Rust AOT `O(ΔN)` Gateway `ds41-asm-server` · `1M+256` Frontend `0.95 ms` / E2E `414 ms` · `<｜DSML｜>` `<40 µs` Zero-Buffer SSE · `248-bit` Sentinel + Resident `32L ViT` · `50.9K |ΔNLL|=6.6e-5` · `8/8 PASS`)** · [M5 Final Verification Report](docs/14-M5-FINAL-VERIFICATION-REPORT.md) · [M5 Empirical JSON](bench/m5_empirical_results.json) · [M4b Verification Report](docs/13-M4B-VERIFICATION-REPORT.md) · [Architecture](#️-system-architecture) · [Build & Verify](#-build--verify) · [Repository Layout](#-repository-layout) · [Porting Guide](#-hardware-porting--calibration) · [Docs](#-docs)
+Release **`v0.1.0` · Milestone `M0–M5` Complete & Sealed ✅ (`M5` Pure-Rust AOT `O(ΔN)` Gateway `ds41-asm-server` · `1M+256` Frontend `0.95 ms` / E2E `414 ms` · `<｜DSML｜>` `<40 µs` Zero-Buffer SSE · `248-bit` Sentinel + Resident `32L ViT` · `50.9K |ΔNLL|=6.6e-5` · `8/8 PASS`)** · [M5 Final Verification Report](docs/14-M5-FINAL-VERIFICATION-REPORT.md) · [256→1M Curves JSON](bench/m5_context_prefill_decode_curves.json) · [M5 Empirical JSON](bench/m5_empirical_results.json) · [M4b Verification Report](docs/13-M4B-VERIFICATION-REPORT.md) · [Architecture](#️-system-architecture) · [Build & Verify](#-build--verify) · [Repository Layout](#-repository-layout) · [Porting Guide](#-hardware-porting--calibration) · [Docs](#-docs)
 
 ---
 
@@ -23,6 +23,12 @@ Milestone **`M0–M5` Complete & Sealed ✅ (`M5` Pure-Rust AOT `O(ΔN)` Gateway
 ## 📊 Performance
 
 Measured on the reference single-GPU workstation (`1× RTX PRO 5000 Blackwell 72 GB SM120a` @ `300 W`, `2× 32-Core Zen 4 8-NUMA DDR5-4800`, `2× Optane P5800X`, `4× PCIe 5.0 NVMe`, CUDA 13.2 `sm_120a`, OS Scheme B). All numbers are real hardware measurements (`"synthetic": false`).
+
+### Continuous `256 → 2K → 1M` Cold Prefill & Coding Agent Decode Curves (`m5_vl_core` with Resident `32L ViT`)
+
+![DS41-ASM Continuous 256→2K→1M Cold Prefill & Coding Agent Decode Curves](assets/ds41_asm_prefill_decode_curves_en.svg)
+
+> Raw 15-knot empirical dataset (`256, 512, 1K, 1.5K, 2K` small dual-bus regime + `4K → 512K → 768K → 1M` exact causal pyramid regime, including incremental TTFT and Rust `blake3` frontend latency): [bench/m5_context_prefill_decode_curves.json](bench/m5_context_prefill_decode_curves.json).
 
 ### Verified Milestone Results (`M0` → `M5`, Strict Zero-Asterisk Verdicts)
 
@@ -218,7 +224,7 @@ DS41-ASM/
 
 | Milestone Reports | Empirical Data (`"synthetic": false`) | Architecture & Specs |
 | :--- | :--- | :--- |
-| [14 · M5 Final Verification Report (Pure-Rust AOT Gateway / 1M+256 0.95ms / 32L ViT / 8/8 PASS ✅)](docs/14-M5-FINAL-VERIFICATION-REPORT.md) | [M5 Zero-Dep Gateway, Inc-Tok, DSML SSE, Vision & 8K–1M JSON](bench/m5_empirical_results.json) | [15 · Porting & Hardware Recalibration Guide](docs/15-PORTING-AND-HARDWARE-RECALIBRATION.md) |
+| [14 · M5 Final Verification Report (Pure-Rust AOT Gateway / 1M+256 0.95ms / 32L ViT / 8/8 PASS ✅)](docs/14-M5-FINAL-VERIFICATION-REPORT.md) | [M5 Empirical JSON](bench/m5_empirical_results.json) / [256→1M Curves JSON](bench/m5_context_prefill_decode_curves.json) | [15 · Porting & Hardware Recalibration Guide](docs/15-PORTING-AND-HARDWARE-RECALIBRATION.md) |
 | [13 · M4b Verification Report (Tri-Source Draft / 1M Agent 268 tok/s / 7-Item Closure)](docs/13-M4B-VERIFICATION-REPORT.md) | [M4b Ablation, `nsys`, Soak & 5-Domain Empirical JSON](bench/m4b_empirical_results.json) | [08 · M1→M5 Handoff & Review Gates](docs/08-EXECUTION-HANDOFF-AND-REVIEW-GATES.md) |
 | [12 · M4a Verification Report (Paired A/B PASS / Roofline Recalibrated)](docs/12-M4A-VERIFICATION-REPORT.md) | [M4a Unified Core, `v0.6.0` Paired A/B & Determinism JSON](bench/m4a_empirical_results.json) | [01 · Roofline, `S=63` VRAM Map & OS/BIOS](docs/01-ROOFLINE-AND-MEMORY-MAP.md) |
 | [11 · M3 / M3.2 Verification Report](docs/11-M3-VERIFICATION-REPORT.md) / [10 · M2 Verification Report](docs/10-M2-VERIFICATION-REPORT.md) | [M3/M3.2 JSON](bench/m3_empirical_results.json) / [M2 JSON](bench/m2_empirical_results.json) | [02 · `890 B/tok` FP4 KV, `0-ULP` & Pyramid](docs/02-DEEPINFER-FP4-KV-AND-PRECISION.md) |

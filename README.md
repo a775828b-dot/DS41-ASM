@@ -6,7 +6,7 @@
 
 稳态推理关键计算路径由自定义 `SM120a` PTX 融合大核与双路 Zen 4 `AVX-512` `8-NUMA` 微核引擎（`libds41_asm.so`）跨 GPU GDDR7、主机 DDR5、傲腾 `io_uring` 与 `4× PCIe 5.0 NVMe` 协同驱动 [DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai)（`0-ULP` 权重无损还原 + 精确因果金字塔尾窗），并由纯 Rust AOT 零工具链依赖增量网关 **`ds41-asm-server`**（`rust_gateway/`，`env -i PATH=""` 独立冷起）统一对外提供 OpenAI `/v1/chat/completions` 与 `/v1/responses` 接口。
 
-当前里程碑：**`M0–M5` 全里程碑完结封板 ✅（`M5` 纯 Rust AOT `O(ΔN)` 增量网关 `ds41-asm-server` · `1M+256` 前端 `0.95 ms` / E2E `414 ms` · `<｜DSML｜>` `<40 µs` 零缓冲工具流 · `248-bit` 宽哨兵 + 常驻 `32L ViT` · `50.9K |ΔNLL|=6.6e-5` · `8/8 PASS`）** · [M5 终版验证报告](docs/14-M5-FINAL-VERIFICATION-REPORT.md) · [M5 实测 JSON](bench/m5_empirical_results.json) · [M4b 验证报告](docs/13-M4B-VERIFICATION-REPORT.md) · [系统架构](#️-系统架构与五大核心支点) · [编译与验证](#-编译与验证) · [仓库架构](#-仓库目录架构) · [跨机型迁移指南](#-跨机型迁移与硬件重标定指南) · [文档导航](#-文档导航)
+当前版本与里程碑：**`v0.1.0` 正式发版 · `M0–M5` 全里程碑完结封板 ✅（`M5` 纯 Rust AOT `O(ΔN)` 增量网关 `ds41-asm-server` · `1M+256` 前端 `0.95 ms` / E2E `414 ms` · `<｜DSML｜>` `<40 µs` 零缓冲工具流 · `248-bit` 宽哨兵 + 常驻 `32L ViT` · `50.9K |ΔNLL|=6.6e-5` · `8/8 PASS`）** · [M5 终版验证报告](docs/14-M5-FINAL-VERIFICATION-REPORT.md) · [256→1M 曲线 JSON](bench/m5_context_prefill_decode_curves.json) · [M5 实测 JSON](bench/m5_empirical_results.json) · [M4b 验证报告](docs/13-M4B-VERIFICATION-REPORT.md) · [系统架构](#️-系统架构与五大核心支点) · [编译与验证](#-编译与验证) · [仓库架构](#-仓库目录架构) · [跨机型迁移指南](#-跨机型迁移与硬件重标定指南) · [文档导航](#-文档导航)
 
 ---
 
@@ -23,6 +23,12 @@
 ## 📊 实测性能与终局目标
 
 测试平台为参考单卡工作站（`1× RTX PRO 5000 Blackwell 72 GB SM120a` @ `300 W`、`2× 32 核 Zen 4 8-NUMA DDR5-4800`、`2× Optane P5800X`、`4× PCIe 5.0 NVMe`、CUDA 13.2 `sm_120a`、OS 方案 B）。全部数据均为真机实测（`"synthetic": false`）。
+
+### `256 → 2K → 1M` 全 15 档连续冷 Prefill 与 Coding Agent 解码吞吐曲线（`m5_vl_core` 常驻 `32L ViT`）
+
+![DS41-ASM 256→2K→1M 连续冷 Prefill 与 Coding Agent 解码吞吐曲线](assets/ds41_asm_prefill_decode_curves_zh.svg)
+
+> 15 档全量原始实测数据（`256, 512, 1K, 1.5K, 2K` 小块双总线区 + `4K → 512K → 768K → 1M` 精确因果金字塔区，含续轮增量 `TTFT` 与 Rust `blake3` 前端耗时）：[bench/m5_context_prefill_decode_curves.json](bench/m5_context_prefill_decode_curves.json)。
 
 ### 全里程碑真机实测结果（`M0` → `M5`，零星号严格判定）
 
@@ -218,7 +224,7 @@ DS41-ASM/
 
 | 里程碑验证报告 | 脱敏真机实测数据 (`"synthetic": false`) | 核心架构与施工门禁规范 |
 | :--- | :--- | :--- |
-| [14 · M5 终版实机验证报告 (纯 Rust AOT 网关 / 1M+256 0.95ms / 32L ViT / 8/8 PASS ✅)](docs/14-M5-FINAL-VERIFICATION-REPORT.md) | [M5 零依赖网关、增量分词、DSML 流、视觉与 8K–1M 实测 JSON](bench/m5_empirical_results.json) | [15 · 跨机型迁移与硬件重标定指南](docs/15-PORTING-AND-HARDWARE-RECALIBRATION.md) |
+| [14 · M5 终版实机验证报告 (纯 Rust AOT 网关 / 1M+256 0.95ms / 32L ViT / 8/8 PASS ✅)](docs/14-M5-FINAL-VERIFICATION-REPORT.md) | [M5 实测 JSON](bench/m5_empirical_results.json) / [256→1M 连续曲线 JSON](bench/m5_context_prefill_decode_curves.json) | [15 · 跨机型迁移与硬件重标定指南](docs/15-PORTING-AND-HARDWARE-RECALIBRATION.md) |
 | [13 · M4b 实机验证报告 (三源无损草稿 / 1M Agent 268 tok/s / 7 项清账)](docs/13-M4B-VERIFICATION-REPORT.md) | [M4b 三源消融、`nsys`、浸泡与五大域实测 JSON](bench/m4b_empirical_results.json) | [08 · M1→M5 执行交接与审核门禁规范](docs/08-EXECUTION-HANDOFF-AND-REVIEW-GATES.md) |
 | [12 · M4a 实机验证报告 (配对 A/B PASS / 步间重标定闭环)](docs/12-M4A-VERIFICATION-REPORT.md) | [M4a 统一核心、`v0.6.0` 配对 A/B 与确定性 JSON](bench/m4a_empirical_results.json) | [01 · 屋顶方程、`S=63` 显存表与 OS/BIOS](docs/01-ROOFLINE-AND-MEMORY-MAP.md) |
 | [11 · M3 / M3.2 实机验证报告](docs/11-M3-VERIFICATION-REPORT.md) / [10 · M2 实机验证报告](docs/10-M2-VERIFICATION-REPORT.md) | [M3/M3.2 JSON](bench/m3_empirical_results.json) / [M2 JSON](bench/m2_empirical_results.json) | [02 · `890 B/tok` FP4 KV、`0-ULP` 与金字塔尾窗](docs/02-DEEPINFER-FP4-KV-AND-PRECISION.md) |

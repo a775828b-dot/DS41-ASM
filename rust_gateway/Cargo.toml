@@ -1,6 +1,6 @@
 [package]
 name = "ds41-asm-server"
-version = "0.5.0"
+version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "Pure-Rust AOT O(delta-N) incremental HTTP/SSE gateway and bare-metal runtime host for DS41-ASM (SM120a + Dual-Socket Zen 4 8-NUMA)"

@@ -378,6 +378,7 @@ enum EngineStreamMsg {
         reused_prompt_tokens: u64,
         generated_tokens: u32,
         finish_reason: u32,
+        expanded_prompt_tokens: usize,
     },
     Error(String),
 }
@@ -408,6 +409,7 @@ unsafe extern "C" fn engine_event_trampoline(
             reused_prompt_tokens: e.reused_prompt_tokens,
             generated_tokens: e.generated_tokens,
             finish_reason: e.finish_reason,
+            expanded_prompt_tokens: e.token_id as usize,
         },
         DS41_RT_EV_ERROR => {
             let err = if e.error_msg.is_null() {
@@ -593,19 +595,25 @@ async fn handle_chat_completions(
         .get("stream_options")
         .and_then(|v| v.get("include_usage"))
         .and_then(Value::as_bool)
-        .unwrap_or(false);
+        .unwrap_or(true);
     let max_new_tokens = top
         .get("max_completion_tokens")
         .or_else(|| top.get("max_tokens"))
         .and_then(Value::as_u64)
-        .unwrap_or(1024)
+        .unwrap_or(32768)
         .clamp(1, 65536) as u32;
     let temperature = top
         .get("temperature")
         .and_then(Value::as_f64)
-        .unwrap_or(0.0) as f32;
-    let top_p = top.get("top_p").and_then(Value::as_f64).unwrap_or(1.0) as f32;
-    let seed = top.get("seed").and_then(Value::as_u64).unwrap_or(42);
+        .unwrap_or(1.0) as f32;
+    let top_p = top.get("top_p").and_then(Value::as_f64).unwrap_or(0.95) as f32;
+    let req_seq = state.req_counter.fetch_add(1, Ordering::Relaxed);
+    let default_seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(42)
+        ^ req_seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let seed = top.get("seed").and_then(Value::as_u64).unwrap_or(default_seed);
     let want_logprobs = top.get("logprobs").and_then(Value::as_bool).unwrap_or(false);
     let top_logprobs = top
         .get("top_logprobs")
@@ -623,7 +631,6 @@ async fn handle_chat_completions(
     let is_thinking = opts.thinking_mode == ThinkingMode::Thinking;
 
     let prompt_tokens_count = encoded.token_ids.len();
-    let req_seq = state.req_counter.fetch_add(1, Ordering::Relaxed);
     let req_id = format!("chatcmpl-ds41-{req_seq}");
     let created = unix_secs();
 
@@ -672,10 +679,11 @@ async fn handle_chat_completions(
         let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<SseEvent, Infallible>>();
         tokio::spawn(async move {
             let mut fsm = DsmlStreamFsm::new(req_id_s.clone(), is_thinking);
-            let mut decoded_ids: Vec<u32> = Vec::with_capacity(max_new_tokens as usize);
-            let mut emitted_utf8_len = 0usize;
+            let mut decoded_ids: Vec<u32> = Vec::with_capacity(max_new_tokens.min(4096) as usize);
+            let mut pending_tok_start = 0usize;
             let mut role_sent = false;
             let mut cached_tokens: u64 = 0;
+            let mut expanded_prompt_toks: usize = 0;
             let mut gen_tokens: u32 = 0;
             let mut finish_str = "stop";
 
@@ -695,6 +703,9 @@ async fn handle_chat_completions(
             };
 
             while let Some(msg) = rx.recv().await {
+                if sse_tx.is_closed() {
+                    break;
+                }
                 match msg {
                     EngineStreamMsg::FirstToken {
                         reused_prompt_tokens,
@@ -715,17 +726,13 @@ async fn handle_chat_completions(
                         }
                         gen_tokens += 1;
                         decoded_ids.push(token_id);
-                        let full_text = tokenizer.decode_tokens(&decoded_ids, false);
-                        if full_text.len() > emitted_utf8_len
-                            && full_text.is_char_boundary(emitted_utf8_len)
-                        {
-                            let piece = &full_text[emitted_utf8_len..];
-                            // Avoid splitting incomplete UTF-8 replacement sequences at end
-                            if !piece.ends_with('\u{FFFD}') {
-                                emitted_utf8_len = full_text.len();
-                                for ev in fsm.push_text(piece) {
-                                    emit_stream_event(ev, &send_chunk, &metrics);
-                                }
+                        // O(1) incremental tail-window UTF-8 decoding (avoids O(N^2) re-decode on 64K streams)
+                        let tail_piece =
+                            tokenizer.decode_tokens(&decoded_ids[pending_tok_start..], false);
+                        if !tail_piece.is_empty() && !tail_piece.ends_with('\u{FFFD}') {
+                            pending_tok_start = decoded_ids.len();
+                            for ev in fsm.push_text(&tail_piece) {
+                                emit_stream_event(ev, &send_chunk, &metrics);
                             }
                         }
                     }
@@ -733,17 +740,19 @@ async fn handle_chat_completions(
                         reused_prompt_tokens,
                         generated_tokens,
                         finish_reason,
+                        expanded_prompt_tokens,
                     } => {
                         cached_tokens = reused_prompt_tokens.max(cached_tokens);
+                        expanded_prompt_toks = expanded_prompt_toks.max(expanded_prompt_tokens);
                         if generated_tokens > gen_tokens {
                             gen_tokens = generated_tokens;
                         }
-                        if decoded_ids.len() > 0 {
-                            let full_text = tokenizer.decode_tokens(&decoded_ids, false);
-                            if full_text.len() > emitted_utf8_len
-                                && full_text.is_char_boundary(emitted_utf8_len)
-                            {
-                                for ev in fsm.push_text(&full_text[emitted_utf8_len..]) {
+                        if pending_tok_start < decoded_ids.len() {
+                            let tail_piece =
+                                tokenizer.decode_tokens(&decoded_ids[pending_tok_start..], false);
+                            pending_tok_start = decoded_ids.len();
+                            if !tail_piece.is_empty() {
+                                for ev in fsm.push_text(&tail_piece) {
                                     emit_stream_event(ev, &send_chunk, &metrics);
                                 }
                             }
@@ -773,6 +782,10 @@ async fn handle_chat_completions(
                 .fetch_add(gen_tokens as u64, Ordering::Relaxed);
             send_chunk(json!({}), Some(finish_str));
             if include_usage {
+                let eff_prompt_tokens = prompt_tokens_count
+                    .max(expanded_prompt_toks)
+                    .max(cached_tokens as usize);
+                let cache_miss_tokens = (eff_prompt_tokens as u64).saturating_sub(cached_tokens);
                 let usage_chunk = json!({
                     "id": req_id_s,
                     "object": "chat.completion.chunk",
@@ -780,9 +793,11 @@ async fn handle_chat_completions(
                     "model": model_s,
                     "choices": [],
                     "usage": {
-                        "prompt_tokens": prompt_tokens_count,
+                        "prompt_tokens": eff_prompt_tokens,
                         "completion_tokens": gen_tokens,
-                        "total_tokens": prompt_tokens_count + gen_tokens as usize,
+                        "total_tokens": eff_prompt_tokens + gen_tokens as usize,
+                        "prompt_cache_hit_tokens": cached_tokens,
+                        "prompt_cache_miss_tokens": cache_miss_tokens,
                         "prompt_tokens_details": {
                             "cached_tokens": cached_tokens
                         }
@@ -802,9 +817,10 @@ async fn handle_chat_completions(
     } else {
         // Non-streaming completion
         let mut fsm = DsmlStreamFsm::new(req_id.clone(), is_thinking);
-        let mut decoded_ids: Vec<u32> = Vec::with_capacity(max_new_tokens as usize);
+        let mut decoded_ids: Vec<u32> = Vec::with_capacity(max_new_tokens.min(4096) as usize);
         let mut token_logprobs: Vec<Value> = Vec::new();
         let mut cached_tokens: u64 = 0;
+        let mut expanded_prompt_toks: usize = 0;
         let mut gen_tokens: u32 = 0;
         let mut finish_reason = DS41_RT_FINISH_STOP;
 
@@ -836,8 +852,10 @@ async fn handle_chat_completions(
                     reused_prompt_tokens,
                     generated_tokens,
                     finish_reason: fr,
+                    expanded_prompt_tokens,
                 } => {
                     cached_tokens = reused_prompt_tokens.max(cached_tokens);
+                    expanded_prompt_toks = expanded_prompt_toks.max(expanded_prompt_tokens);
                     if generated_tokens > gen_tokens {
                         gen_tokens = generated_tokens;
                     }
@@ -937,6 +955,10 @@ async fn handle_chat_completions(
             choice_obj["logprobs"] = json!({ "content": token_logprobs });
         }
 
+        let eff_prompt_tokens = prompt_tokens_count
+            .max(expanded_prompt_toks)
+            .max(cached_tokens as usize);
+        let cache_miss_tokens = (eff_prompt_tokens as u64).saturating_sub(cached_tokens);
         let body_json = json!({
             "id": req_id,
             "object": "chat.completion",
@@ -944,9 +966,11 @@ async fn handle_chat_completions(
             "model": model_name,
             "choices": [choice_obj],
             "usage": {
-                "prompt_tokens": prompt_tokens_count,
+                "prompt_tokens": eff_prompt_tokens,
                 "completion_tokens": gen_tokens,
-                "total_tokens": prompt_tokens_count + gen_tokens as usize,
+                "total_tokens": eff_prompt_tokens + gen_tokens as usize,
+                "prompt_cache_hit_tokens": cached_tokens,
+                "prompt_cache_miss_tokens": cache_miss_tokens,
                 "prompt_tokens_details": {
                     "cached_tokens": cached_tokens
                 }
@@ -1059,6 +1083,8 @@ async fn handle_responses(
     chat_req.insert("stream".to_string(), Value::Bool(false));
     if let Some(mot) = obj.get("max_output_tokens") {
         chat_req.insert("max_tokens".to_string(), mot.clone());
+    } else if !chat_req.contains_key("max_tokens") && !chat_req.contains_key("max_completion_tokens") {
+        chat_req.insert("max_tokens".to_string(), json!(32768));
     }
     let chat_bytes = Bytes::from(serde_json::to_vec(&chat_req).unwrap_or_default());
     let chat_resp = handle_chat_completions(State(Arc::clone(&state)), headers, chat_bytes).await;
@@ -1125,6 +1151,8 @@ async fn handle_responses(
             "input_tokens": prompt_t,
             "output_tokens": comp_t,
             "total_tokens": prompt_t + comp_t,
+            "prompt_cache_hit_tokens": cached_t,
+            "prompt_cache_miss_tokens": prompt_t.saturating_sub(cached_t),
             "input_tokens_details": { "cached_tokens": cached_t }
         },
         "ds41_telemetry": chat_val.get("ds41_telemetry").cloned().unwrap_or(Value::Null),
@@ -1199,9 +1227,15 @@ async fn handle_completions(
     let temperature = val
         .get("temperature")
         .and_then(Value::as_f64)
-        .unwrap_or(0.0) as f32;
-    let top_p = val.get("top_p").and_then(Value::as_f64).unwrap_or(1.0) as f32;
-    let seed = val.get("seed").and_then(Value::as_u64).unwrap_or(42);
+        .unwrap_or(1.0) as f32;
+    let top_p = val.get("top_p").and_then(Value::as_f64).unwrap_or(0.95) as f32;
+    let cmpl_seq = state.req_counter.fetch_add(1, Ordering::Relaxed);
+    let default_seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(42)
+        ^ cmpl_seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let seed = val.get("seed").and_then(Value::as_u64).unwrap_or(default_seed);
     let want_logprobs = val.get("logprobs").is_some_and(|v| !v.is_null());
     let ignore_eos = val
         .get("ignore_eos")
@@ -1256,7 +1290,7 @@ async fn handle_completions(
     }
     let text = state.tokenizer.decode_tokens(&out_ids, false);
     Json(json!({
-        "id": format!("cmpl-ds41-{}", state.req_counter.fetch_add(1, Ordering::Relaxed)),
+        "id": format!("cmpl-ds41-{cmpl_seq}"),
         "object": "text_completion",
         "created": unix_secs(),
         "model": model_name,

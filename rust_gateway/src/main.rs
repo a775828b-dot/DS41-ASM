@@ -22,9 +22,9 @@ use base64::Engine as _;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 
 #[derive(Debug, Default)]
@@ -136,9 +136,13 @@ fn parse_args() -> Result<CliArgs, String> {
             "--bench-turns" => args.bench_turns = next_val(&argv, &mut i, "--bench-turns")?.parse().map_err(|e| format!("{e}"))?,
             "--bench-1m-tokens" => args.bench_1m_tokens = next_val(&argv, &mut i, "--bench-1m-tokens")?.parse().map_err(|e| format!("{e}"))?,
             "--bench-out" => args.bench_out = Some(PathBuf::from(next_val(&argv, &mut i, "--bench-out")?)),
+            "--version" | "-V" => {
+                println!("ds41-asm-server 0.1.0");
+                std::process::exit(0);
+            }
             "--help" | "-h" => {
                 println!(
-                    "ds41-asm-server v0.5.0 — Pure-Rust AOT O(delta-N) Gateway & Bare Runtime Host\n\
+                    "ds41-asm-server v0.1.0 — Pure-Rust AOT O(delta-N) Gateway & Bare Runtime Host\n\
                      Flags:\n  \
                      --bind <HOST:PORT>           Listen address (default 127.0.0.1:29528)\n  \
                      --model-dir <DIR>            Model directory containing tokenizer.json\n  \
@@ -638,6 +642,120 @@ fn find_default_backend_lib(args: &CliArgs) -> Option<PathBuf> {
     None
 }
 
+fn local_timestamp() -> String {
+    #[cfg(unix)]
+    unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&now, &mut tm);
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        "1970-01-01 00:00:00".to_string()
+    }
+}
+
+fn spawn_batch_telemetry_logger(
+    backend: Arc<RuntimeBackend>,
+    stop: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("ds41-telemetry".to_string())
+        .spawn(move || {
+            let mut prev_gen: u64 = 0;
+            let mut prev_ver_rounds: u64 = 0;
+            let mut prev_prefill: u64 = 0;
+            let mut prev_gpu_ns: u64 = 0;
+            let mut prev_t = Instant::now();
+            if let Some(m) = backend.metrics_json() {
+                prev_gen = m.get("generated_tokens").and_then(Value::as_u64).unwrap_or(0);
+                prev_ver_rounds = m.get("verification_rounds").and_then(Value::as_u64).unwrap_or(0);
+                prev_prefill = m.get("prefill_tokens").and_then(Value::as_u64).unwrap_or(0);
+                prev_gpu_ns = m.get("replay_gpu_ns").and_then(Value::as_u64).unwrap_or(0);
+            }
+            while !stop.load(Ordering::Relaxed) {
+                for _ in 0..10 {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                let Some(m) = backend.metrics_json() else {
+                    continue;
+                };
+                let now = Instant::now();
+                let dt = now.duration_since(prev_t).as_secs_f64().max(0.1);
+                prev_t = now;
+                let gen_tok = m.get("generated_tokens").and_then(Value::as_u64).unwrap_or(prev_gen);
+                let ver_rounds = m
+                    .get("verification_rounds")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(prev_ver_rounds);
+                let prefill = m.get("prefill_tokens").and_then(Value::as_u64).unwrap_or(prev_prefill);
+                let gpu_ns = m.get("replay_gpu_ns").and_then(Value::as_u64).unwrap_or(prev_gpu_ns);
+                let active = m.get("active").and_then(Value::as_u64).unwrap_or(0);
+                let pending = m.get("pending").and_then(Value::as_u64).unwrap_or(0);
+                let cached_pages = m.get("cached_pages").and_then(Value::as_u64).unwrap_or(0);
+                let page_tok = m.get("page_tokens").and_then(Value::as_u64).unwrap_or(128);
+
+                let d_gen = gen_tok.saturating_sub(prev_gen);
+                let d_ver = ver_rounds.saturating_sub(prev_ver_rounds);
+                let d_pre = prefill.saturating_sub(prev_prefill);
+                let d_gpu_s = (gpu_ns.saturating_sub(prev_gpu_ns) as f64) * 1e-9;
+                prev_gen = gen_tok;
+                prev_ver_rounds = ver_rounds;
+                prev_prefill = prefill;
+                prev_gpu_ns = gpu_ns;
+
+                if d_pre > 0 {
+                    let eff_pre_dt = if active > 0 && d_gen == 0 {
+                        dt
+                    } else {
+                        d_gpu_s.clamp(0.05, dt)
+                    };
+                    let ptps = (d_pre as f64) / eff_pre_dt;
+                    eprintln!(
+                        "[{}] Prefill batch, #new-seq: {}, #new-token: {}, #cached-token: {}, #running-req: {}, input throughput (token/s): {:.1}",
+                        local_timestamp(),
+                        active.max(1),
+                        d_pre,
+                        cached_pages * page_tok,
+                        active,
+                        ptps
+                    );
+                }
+                if d_gen > 0 {
+                    let eff_dt = if active > 0 { dt } else { d_gpu_s.clamp(0.02, dt) };
+                    let tps = (d_gen as f64) / eff_dt;
+                    let acc = if d_ver > 0 {
+                        (d_gen as f64) / (d_ver as f64)
+                    } else {
+                        1.0
+                    };
+                    eprintln!(
+                        "[{}] Decode batch, #running-req: {}, #full token: {}, accept len: {:.2}, #queue-req: {}, gen throughput (token/s): {:.1}",
+                        local_timestamp(),
+                        active.max(1),
+                        cached_pages * page_tok + d_gen,
+                        acc,
+                        pending,
+                        tps
+                    );
+                }
+            }
+        })
+        .expect("spawn ds41-telemetry thread")
+}
+
 fn main() {
     // Bounded 4-worker HTTP runtime avoids spawning 128 Tokio threads & 128 cold glibc arenas
     // on dual-socket EPYC hosts where 112 compute cores are dedicated to the MoE engine.
@@ -768,13 +886,26 @@ async fn async_main() {
     };
     let local_addr = tcp.local_addr().unwrap();
     eprintln!(
-        "[ds41-asm-server] READY on http://{} (models={:?}, vision={}, boot={:.2}s, PATH={:?})",
+        "[ds41-asm-server] READY on http://{} (v0.1.0, models={:?}, vision={}, boot={:.2}s, PATH={:?})",
         local_addr,
         state.listed_models,
         state.vision_enabled,
         t_boot.elapsed().as_secs_f64(),
         std::env::var("PATH").unwrap_or_default(),
     );
+    let batch_log_enabled = std::env::var("DS41_DISABLE_BATCH_LOG").ok().as_deref() != Some("1");
+    if batch_log_enabled {
+        eprintln!("[{}] The server is fired up and ready to roll!", local_timestamp());
+    }
+    let telemetry_stop = Arc::new(AtomicBool::new(false));
+    let telemetry_handle = if batch_log_enabled {
+        state
+            .backend
+            .as_ref()
+            .map(|b| spawn_batch_telemetry_logger(Arc::clone(b), Arc::clone(&telemetry_stop)))
+    } else {
+        None
+    };
 
     let router = build_router(state);
     let listener = NoDelayListener::new(tcp);
@@ -800,10 +931,14 @@ async fn async_main() {
         eprintln!("[ds41-asm-server] Shutting down cleanly...");
     };
 
-    if let Err(e) = axum::serve(listener, router)
+    let serve_res = axum::serve(listener, router)
         .with_graceful_shutdown(shutdown)
-        .await
-    {
+        .await;
+    telemetry_stop.store(true, Ordering::Relaxed);
+    if let Some(th) = telemetry_handle {
+        let _ = th.join();
+    }
+    if let Err(e) = serve_res {
         eprintln!("[ds41-asm-server] Server error: {e}");
         std::process::exit(1);
     }
