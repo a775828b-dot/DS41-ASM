@@ -207,7 +207,7 @@
     "pass": true
   },
   "ablation_4arm_and_same_config_v060": {
-    "note_gpu_recall_scope": "M4b same-config arm runs XFLARE_SAM_ENABLE=0 with GPU-only >= 6-gram Full-1M SAM recall (vs v0.6.0 5/3-gram GPU recall); all arms execute in fresh isolated processes",
+    "note_gpu_recall_scope": "M4b same-config arm runs HOST_SAM_ENABLE=0 with GPU-only >= 6-gram Full-1M SAM recall (vs v0.6.0 5/3-gram GPU recall); all arms execute in fresh isolated processes",
     "same_config_v060_paired_ab": {
       "open_prose_v060_tok_s": 101.44,
       "open_prose_m4b_same_cfg_tok_s": 103.05,

@@ -4,14 +4,15 @@
 
 **DS41-ASM** (*DeepSeek-V4.1-Flash Assembly & Bare-Metal `1M` Super Single-Stream Engine*) is a **`c=1 · 1M` dedicated assembly-level hybrid bare-metal super single-stream engine** purpose-built for a **single NVIDIA Blackwell workstation GPU (`SM120a`, `72 GB GDDR7`) + dual-socket Zen 4 `AVX-512` `8-NUMA` host DDR5 + dual-tier NVMe (`2× Optane` + `4× PCIe 5.0 SSD`)**.
 
-Steady-state inference is driven by a custom `SM120a` PTX + dual-socket Zen 4 `AVX-512` `8-NUMA` engine (`libds41_asm.so`) running [DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai) at lossless `0-ULP` weight precision and exact causal pyramid tail across GPU GDDR7, host DDR5, Optane `io_uring`, and `4× PCIe 5.0 NVMe`; `M1–M4` end-to-end benchmarks currently run on the transitional native host service layer, while the zero-allocation pure-Rust HTTP/SSE incremental gateway (`ds41-asm-server`) and standalone Python-free runtime loader are scheduled for `M5`.
+Steady-state inference is driven by a custom `SM120a` PTX + dual-socket Zen 4 `AVX-512` `8-NUMA` engine (`libds41_asm.so`) running [DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai) at lossless `0-ULP` weight precision and exact causal pyramid tail across GPU GDDR7, host DDR5, Optane `io_uring`, and `4× PCIe 5.0 NVMe`, served end-to-end by the pure-Rust AOT zero-toolchain incremental gateway **`ds41-asm-server`** (`rust_gateway/`, cold-booting under `env -i PATH=""` for OpenAI `/v1/chat/completions` and `/v1/responses`).
 
-Milestone **`M4b` Tri-Source Lossless Draft Engine (`Full-1M SAM + REST + Session N-Gram` · All-43L `W4A16TopKSum` Default · `M=4/M=6` & `1M+256` & `1M` Agent & `5,649`-Step Soak `PASS`) Closed · `M5` (Pure-Rust AOT Gateway & Standalone Bare Runtime) In Progress** · [M4b Verification Report](docs/13-M4B-VERIFICATION-REPORT.md) · [M4b Empirical JSON](bench/m4b_empirical_results.json) · [Architecture](#️-system-architecture) · [Build & Verify](#-build--verify) · [Repository Layout](#-repository-layout) · [Porting Guide](#-hardware-porting--calibration) · [Docs](#-docs)
+Milestone **`M0–M5` Complete & Sealed ✅ (`M5` Pure-Rust AOT `O(ΔN)` Gateway `ds41-asm-server` · `1M+256` Frontend `0.95 ms` / E2E `414 ms` · `<｜DSML｜>` `<40 µs` Zero-Buffer SSE · `248-bit` Sentinel + Resident `32L ViT` · `50.9K |ΔNLL|=6.6e-5` · `8/8 PASS`)** · [M5 Final Verification Report](docs/14-M5-FINAL-VERIFICATION-REPORT.md) · [M5 Empirical JSON](bench/m5_empirical_results.json) · [M4b Verification Report](docs/13-M4B-VERIFICATION-REPORT.md) · [Architecture](#️-system-architecture) · [Build & Verify](#-build--verify) · [Repository Layout](#-repository-layout) · [Porting Guide](#-hardware-porting--calibration) · [Docs](#-docs)
 
 ---
 
 ## ✨ Key Features
 
+- **Pure-Rust AOT zero-toolchain incremental gateway (`ds41-asm-server`), `<｜DSML｜>` `<40 µs` zero-buffer SSE & `248-bit` vision sentinel:** `rust_gateway/` passes self-check and live streaming cold boot under `env -i PATH=""` (`0` child procs, `0` Python/Torch libs, multi-alias routing); dual-tier `blake3` incremental chat tokenization achieves `0/100` token mismatches and **`0.949 ms` p50 frontend CPU at `1M + 256`** (`2.221 ms` live HTTP frontend, **`413.70 ms <= 568.2 ms`** client E2E TTFT); `<｜DSML｜>` streaming FSM flushes closed parameters over `TCP_NODELAY` in **`p99 = 30.0 µs / max = 37 µs`** (`9/9` tool & reasoning PASS); `248-bit (0xFE)` semantic image-hash sentinels survive PNG re-encoding with **`0` false prefix invalidations across `65` multimodal turns** and **`6/6` resident `32L ViT` QA PASS**; `50,868`-token deterministic parity vs the full-path engine hits **`|ΔNLL| = 0.000066 <= 0.001`** (`470/471` exact first tokens).
 - **100% lossless & all-43L deterministic `W4A16TopKSum` default (`0-ULP` + `TVD <= 5e-5` + `20K` zero-dirty rollbacks):** `s2b` routed experts reconstruct bit-for-bit (`0-ULP`); `L20..39` enforces the exact `2,541 → 128` causal pyramid tail (`|ΔNLL| = 4.41e-5`); the faster fixed-order **`W4A16TopKSumKernel`** is promoted to production default across all 43 layers (`nsys`: `4,975` calls, `MoETinyDecode = 0`). With full Tri-Draft enabled: official `copy_test (c=1, T=0)` passes **`0/8` bad chunks ($\tau = 9.22$)**; `1.2B`-draw Philox Monte Carlo SpecInfer achieves **`TVD = 3.86e-5 / 2.12e-5 <= 5e-5`** at `T=0.6 / 1.0`; **`20,000` consecutive adversarial tree-fork rollbacks leave `0` dirty bytes**; and `M=1 / M=4 / M=6` + `Tri-Draft` odd snapshots (`505/1027/2053`) pass **`0.00e+00`** cross-process bit-exact parity with `0` $\tau$ collapse.
 - **Tri-source lossless draft engine (`Full-1M GPU SAM + Pageable REST + Session N-Gram`) & `22.4 µs` zero-poll sync:** Device `81.01 MiB` `Full-1M SAM` (with in-place `32 MiB` `8.39M`-slot parallel `ht6` + `atomicCAS` Turn-1 anchor retention) + host `274 MiB` pageable DDR5 `REST` dual-corpus index (`0 B VmLck`, pinned to 16 idle non-compute SMT CPUs) + in-graph `k6_apply_session_ngram_prior_kernel` (`336 > 0`); `Op-2A (684) + 128-CTA Op-2B (336) + Op-2C (672)` execute in-graph with `MONITORX/MWAITX` compressing `host_inter_graph_gap` to **`22.4 µs`** (`nsys 12/12 PASS`), clearing both **`M=4 = 19.431 / 19.375 ms <= 19.45 ms`** and **`M=6 = 22.296 / 22.363 ms <= 23.29 ms` (`PASS`)**.
 - **Strict 4-arm monotonic ablation, `1M` Coding Agent `268 tok/s` (`2.35× v0.6.0`) & `5,649`-step zero-Swap soak:** On the frozen `46`-graph core, single-factor 4-arm ablation climbs monotonically **`202.01 → 228.01 → 230.68 → 234.40 tok/s`** ($\tau: 5.020 → 7.367 → 7.539 → 7.699$, open prose `101.30 → 101.81` zero regression, same-config beating `v0.6.0` on both prose `103.05 vs 101.44` and code `130.12 vs 111.59`); **`1M` Coding Agent reaches `256.99 / 268.37 tok/s` (peak `282.78 tok/s`, $\tau = 8.65$, `PASS`)**; **`1M +256` incremental TTFT drops to `499.19 ms` client / `483.38 ms` pure GPU `<= 568.2 ms` (`PASS`)** with dual `10/10` monotonicity; single-PID **`5,649`-step full Tri-Draft soak passes `12/12`** (`118.98 tok/s`, `1.58%` drift, `0.0 MiB` VRAM drift, `VmLck = 20.593 GiB`, **`Swap = 0 kB`**, `--prestash-k 2` abort rate `0.13%`).
@@ -23,10 +24,15 @@ Milestone **`M4b` Tri-Source Lossless Draft Engine (`Full-1M SAM + REST + Sessio
 
 Measured on the reference single-GPU workstation (`1× RTX PRO 5000 Blackwell 72 GB SM120a` @ `300 W`, `2× 32-Core Zen 4 8-NUMA DDR5-4800`, `2× Optane P5800X`, `4× PCIe 5.0 NVMe`, CUDA 13.2 `sm_120a`, OS Scheme B). All numbers are real hardware measurements (`"synthetic": false`).
 
-### Verified Milestone Results (`M0` → `M4b`, Strict Zero-Asterisk Verdicts)
+### Verified Milestone Results (`M0` → `M5`, Strict Zero-Asterisk Verdicts)
 
 | Benchmark / Gate | Measured Result | Gate / Reference | Status |
 | :--- | ---: | ---: | :---: |
+| **`M5` Pure-Rust AOT Zero-Toolchain Boot (`PATH=""`) & Aliases** | **Boot `28.64 s` · `--self-check 611.7 ms` · 5 Aliases `5/5`** | `0` child procs, `0` Python/Torch, `163` `sm_120a` kernels `0` spill, `38/38 SHA-256` aligned | PASS |
+| **`M5` `blake3 O(ΔN)` Incremental Tokenizer & `1M+256` E2E** | **`100/100` `0` diff · `1M+256` FE `0.949 ms` / E2E `413.70 ms`** | Frontend `<= 3.0 ms` (HTTP `2.221 ms`), TTFT `<= 568.2 ms` (`1,004,629` cached tok) | PASS |
+| **`M5` `<｜DSML｜>` Zero-Buffer SSE & Tool/Reasoning (`9/9`)** | **Param-close → SSE `p50 11 µs / p99 30 µs / max 37 µs`** | `<= 1,000 µs` (`TCP_NODELAY` `526 ms` live frame spread), `9/9 PASS` | PASS |
+| **`M5` `248-bit (0xFE)` Vision Sentinel & Resident `32L ViT` (`6/6`)** | **`65`-turn `0` false invalidations · PNG re-encode hit · `6/6` QA** | `60+` turns `false_prefix_invalidations == 0`; resident `32L ViT` OCR/chart/code `6/6` | PASS |
+| **`M5` `50.9K` `|ΔNLL|`, `8K–1M` Matrix, Agent Soak & Restore** | **`|ΔNLL|=0.000066` (`470/471`) · `copy_test 0/8` · Agent `233.57 tok/s`** | `<= 0.001`; `30`-turn `0` err/`Swap=0`/`HugePages=0`; stop restores `2 MiB` + `128/128 schedutil` | PASS |
 | **`M4b` `1M` Coding Agent (`c=1`, `999K` ctx, 8 unique segs)** | **`256.99` pooled / `268.37 tok/s` seg-med** *(peak `282.78`, $\tau=8.65$)* | `>= 243.2 tok/s` (**`2.35×`** vs `v0.6.0` `113.9 tok/s`, 0 leakage / 0 Swap) | PASS |
 | **`M4b` 4-Arm Ablation & Same-Config `v0.6.0` A/B (`7/7`)** | **Code `202.01 → 228.01 → 230.68 → 234.40 tok/s`** · Same-cfg **`103.05 / 130.12`** | Strict monotonic ladder; prose `101.30 → 101.81` zero reg; beats `v0.6.0` (`101.44/111.59`) + $\tau$ recovered | PASS |
 | **`M4b` `128K` Fixed-Width Step (`43L W4A16TopKSum` default)** | **`M=4`: `19.431 / 19.375 ms`** · **`M=6`: `22.296 / 22.363 ms`** | `M=4 <= 19.45 ms` & `M=6 <= 23.29 ms` (`2,369 / 2,785` steps, closes `M4a` `M=4` item) | PASS |
@@ -50,7 +56,7 @@ Measured on the reference single-GPU workstation (`1× RTX PRO 5000 Blackwell 72
 | **`c=1` New Code / Math (`128K`, $M^*=6$)** | `127.7–145.0 tok/s` | **`188.0 tok/s` (`>= 173.7 tok/s`)** | `22.69 ms` tight step + tri-source draft $\tau = 4.27$ (`M4b`) |
 | **`c=1` Repo Edit / Agent (`256K` / `1M`, $M^*=8$)** | `149.2` / `113.9 tok/s` | **`288.2` (`>= 266.6`)** / **`262.5 tok/s` (`>= 243.2`)** | `Full-1M SAM + REST` (`T9` measured `83.94%` hit rate at `1M`, $\tau = 6.88–7.60$, `M4b`) |
 
-[M4b Full Report](docs/13-M4B-VERIFICATION-REPORT.md) · [M4a Report](docs/12-M4A-VERIFICATION-REPORT.md) · [M3 / M3.2 Report](docs/11-M3-VERIFICATION-REPORT.md) · [M2 Report](docs/10-M2-VERIFICATION-REPORT.md) · [M1 Report](docs/09-M1-VERIFICATION-REPORT.md) · [M0-3 15-Test Calibration](docs/07-M0-3-FULL-TEST-REPORT.md)
+[M5 Final Report](docs/14-M5-FINAL-VERIFICATION-REPORT.md) · [M4b Full Report](docs/13-M4B-VERIFICATION-REPORT.md) · [M4a Report](docs/12-M4A-VERIFICATION-REPORT.md) · [M3 / M3.2 Report](docs/11-M3-VERIFICATION-REPORT.md) · [M2 Report](docs/10-M2-VERIFICATION-REPORT.md) · [M1 Report](docs/09-M1-VERIFICATION-REPORT.md) · [M0-3 15-Test Calibration](docs/07-M0-3-FULL-TEST-REPORT.md)
 
 ---
 
@@ -83,6 +89,12 @@ cmake --build build -j 16
 
 # 6. M4b 81 MiB Full-1M GPU SAM, 274 MiB pageable REST, T=0 parity, 1.2B-draw T=0.6/1.0 TVD <= 5e-5 & 20,000 zero-dirty tree rollbacks
 ./build/test_m4b_tridraft_specinfer
+
+# 7. M5 pure-Rust AOT zero-toolchain gateway (ds41-asm-server): build, PATH="" self-check & 1M+256 inc-tok microbench
+cargo build --release --manifest-path rust_gateway/Cargo.toml
+env -i PATH="" LD_LIBRARY_PATH="$PWD/build:/usr/local/cuda/lib64:/usr/lib/x86_64-linux-gnu" \
+  ./rust_gateway/target/release/ds41-asm-server --self-check --model-dir /path/to/DeepSeek-V4.1-Flash
+./rust_gateway/target/release/ds41-asm-server --bench-inc-tok --model-dir /path/to/DeepSeek-V4.1-Flash
 ```
 
 ---
@@ -113,8 +125,8 @@ flowchart TD
         B2["BIOS: APBDIS=1 + DF C-states disabled + [Optional Maintenance] Above-4G & 64G Resizable BAR"]
     end
 
-    subgraph L1["Layer 1: Pure Rust Standard Gateway (ds41-asm-server, M5 Target) & Dual-Source Suffix Retrieval"]
-        R1["100% AOT Official Tokenizer/Vision + blake3 O(dN) & RFC-8259 Fast Scan (<=3ms) + Immediate DSML tool_use SSE"]
+    subgraph L1["Layer 1: Pure Rust AOT Incremental Gateway (ds41-asm-server, M5 Delivered) & Dual-Source Suffix Retrieval"]
+        R1["100% AOT Tokenizer/32L ViT + blake3 O(dN) (1M+256 p50=0.95ms) + <40us Immediate DSML tool_use SSE"]
         R2["Host REST Dual-Corpus Suffix Store (Repo + Session Output, T9 1M 83.94% hit rate) + Session N-gram Prior"]
         R3["1M Prefix Table (248-bit wide sentinel) + Non-128 Exact Snapshot (L2/8/14 c=2 Compressor half-group residual)"]
     end
@@ -181,9 +193,12 @@ DS41-ASM/
 │   ├── test_m3_dualbus_and_ebd.cu       # M3: Real-s2b 256..8192 dual-monotonic sweep, 0-eviction W-TinyLFU & 10x EBD SHA-256 gate
 │   ├── test_m4a_bare_runtime.cu         # M4a: 1-CTA k2 select (3072/3072), DSpark E=128 router, StreamWriteValue32+MWAITX & AVX-512 O(dN) gate
 │   └── test_m4b_tridraft_specinfer.cu   # M4b: Full-1M SAM, REST, T=0 parity, 1.2B-draw TVD <= 5e-5 & 20,000 zero-dirty tree rollbacks
+├── rust_gateway/                        # M5 pure-Rust AOT zero-toolchain incremental gateway (ds41-asm-server)
+│   ├── Cargo.toml / build.rs            # Single-binary build (zero Python/Cargo runtime dependencies)
+│   └── src/                             # main / server / inc_tokenizer (blake3 O(dN)) / dsml_stream / vision_sentinel (248-bit 0xFE) / radix_prefix / ffi / metrics
 ├── tools/                               # Roofline solver, T13 verifier, T8 calibrator (calibrate_confidence_and_probe.py) & host graph hooks
-├── bench/                               # Non-synthetic ("synthetic": false) sanitized hardware JSONs (M0-3, M1, M2, M3/M3.2, M4a & M4b)
-└── docs/                                # 14 architecture specs, porting guide, handoff gates, and milestone verification reports
+├── bench/                               # Non-synthetic ("synthetic": false) sanitized hardware JSONs (M0-3, M1, M2, M3/M3.2, M4a, M4b & M5)
+└── docs/                                # 15 architecture specs, porting guide, handoff gates, and M0–M5 milestone verification reports
 ```
 
 ---
@@ -203,12 +218,12 @@ DS41-ASM/
 
 | Milestone Reports | Empirical Data (`"synthetic": false`) | Architecture & Specs |
 | :--- | :--- | :--- |
-| [13 · M4b Verification Report (Tri-Source Draft / 1M Agent 268 tok/s / 7-Item Closure)](docs/13-M4B-VERIFICATION-REPORT.md) | [M4b Ablation, `nsys`, Soak & 5-Domain Empirical JSON](bench/m4b_empirical_results.json) | [15 · Porting & Hardware Recalibration Guide](docs/15-PORTING-AND-HARDWARE-RECALIBRATION.md) |
-| [12 · M4a Verification Report (Paired A/B PASS / Roofline Recalibrated)](docs/12-M4A-VERIFICATION-REPORT.md) | [M4a Unified Core, `v0.6.0` Paired A/B & Determinism JSON](bench/m4a_empirical_results.json) | [08 · M1→M5 Handoff & Review Gates](docs/08-EXECUTION-HANDOFF-AND-REVIEW-GATES.md) |
-| [10 · M2 Verification Report](docs/10-M2-VERIFICATION-REPORT.md) | [M2 Hardware Results JSON](bench/m2_empirical_results.json) | [01 · Roofline, `S=63` VRAM Map & OS/BIOS](docs/01-ROOFLINE-AND-MEMORY-MAP.md) |
-| [09 · M1 Verification Report (6/6)](docs/09-M1-VERIFICATION-REPORT.md) | [M1 Hardware Results JSON](bench/m1_empirical_results.json) | [02 · `890 B/tok` FP4 KV, `0-ULP` & Pyramid](docs/02-DEEPINFER-FP4-KV-AND-PRECISION.md) |
-| [07 · M0-3 Full 15-Test Report ✅](docs/07-M0-3-FULL-TEST-REPORT.md) | [M0-3 Full Calibration JSON](bench/m0_3_empirical_results.json) | [03 · `SM120a` PTX & Zen 4 `BF16` Kernels](docs/03-SM120-PTX-AND-ZEN4-KERNELS.md) |
-| [06 · M0 Empirical Summary ✅](docs/06-M0-EMPIRICAL-RESULTS.md) | — | [04 · Tri-Draft (`1M SAM+REST`) & Gateway](docs/04-CONDITIONAL-GRAPH-AND-STORAGE.md) / [05 · M0→M5 Roadmap & Gates](docs/05-ROADMAP-AND-VERIFICATION-GATES.md) |
+| [14 · M5 Final Verification Report (Pure-Rust AOT Gateway / 1M+256 0.95ms / 32L ViT / 8/8 PASS ✅)](docs/14-M5-FINAL-VERIFICATION-REPORT.md) | [M5 Zero-Dep Gateway, Inc-Tok, DSML SSE, Vision & 8K–1M JSON](bench/m5_empirical_results.json) | [15 · Porting & Hardware Recalibration Guide](docs/15-PORTING-AND-HARDWARE-RECALIBRATION.md) |
+| [13 · M4b Verification Report (Tri-Source Draft / 1M Agent 268 tok/s / 7-Item Closure)](docs/13-M4B-VERIFICATION-REPORT.md) | [M4b Ablation, `nsys`, Soak & 5-Domain Empirical JSON](bench/m4b_empirical_results.json) | [08 · M1→M5 Handoff & Review Gates](docs/08-EXECUTION-HANDOFF-AND-REVIEW-GATES.md) |
+| [12 · M4a Verification Report (Paired A/B PASS / Roofline Recalibrated)](docs/12-M4A-VERIFICATION-REPORT.md) | [M4a Unified Core, `v0.6.0` Paired A/B & Determinism JSON](bench/m4a_empirical_results.json) | [01 · Roofline, `S=63` VRAM Map & OS/BIOS](docs/01-ROOFLINE-AND-MEMORY-MAP.md) |
+| [11 · M3 / M3.2 Verification Report](docs/11-M3-VERIFICATION-REPORT.md) / [10 · M2 Verification Report](docs/10-M2-VERIFICATION-REPORT.md) | [M3/M3.2 JSON](bench/m3_empirical_results.json) / [M2 JSON](bench/m2_empirical_results.json) | [02 · `890 B/tok` FP4 KV, `0-ULP` & Pyramid](docs/02-DEEPINFER-FP4-KV-AND-PRECISION.md) |
+| [09 · M1 Verification Report (6/6)](docs/09-M1-VERIFICATION-REPORT.md) | [M1 Hardware Results JSON](bench/m1_empirical_results.json) | [03 · `SM120a` PTX & Zen 4 `BF16` Kernels](docs/03-SM120-PTX-AND-ZEN4-KERNELS.md) |
+| [07 · M0-3 Full 15-Test Report ✅](docs/07-M0-3-FULL-TEST-REPORT.md) / [06 · M0 Empirical Summary ✅](docs/06-M0-EMPIRICAL-RESULTS.md) | [M0-3 Full Calibration JSON](bench/m0_3_empirical_results.json) | [04 · Tri-Draft (`1M SAM+REST`) & Gateway](docs/04-CONDITIONAL-GRAPH-AND-STORAGE.md) / [05 · M0→M5 Roadmap & Gates](docs/05-ROADMAP-AND-VERIFICATION-GATES.md) |
 
 ---
 

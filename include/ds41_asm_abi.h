@@ -1875,6 +1875,117 @@ ds41_status_t ds41_m4b_tree_swa_snapshot_slots_sm120(
     void*           cuda_stream
 );
 
+// ============================================================================
+// 10. M5 Pure-Rust AOT Gateway & Bare Runtime Driver C ABI (Zero Toolchain)
+// ============================================================================
+#define DS41_M5_ABI_VERSION             1
+#define DS41_M5_VISION_SENTINEL_PREFIX  0xFEu /* 8-bit out-of-vocab tag + 248-bit blake3 digest */
+#define DS41_M5_VISION_SENTINEL_WORDS   8     /* 8 x u32 out-of-vocab words >= 0xFE000000 */
+
+#define DS41_RT_EV_FIRST_TOKEN          1u
+#define DS41_RT_EV_TOKEN                2u
+#define DS41_RT_EV_FINISHED             3u
+#define DS41_RT_EV_ERROR                4u
+
+#define DS41_RT_FINISH_STOP             0u
+#define DS41_RT_FINISH_LENGTH           1u
+#define DS41_RT_FINISH_TOOL_CALLS       2u
+#define DS41_RT_FINISH_ERROR            3u
+
+typedef struct ds41_rt_handle_s ds41_rt_handle_t;
+
+typedef struct ds41_rt_config_s {
+    uint32_t    abi_version;
+    const char* core_dir;
+    const char* pool_manifest;
+    const char* seed_profile;
+    const char* model_dir;
+    const char* served_model;
+    const char* rest_repo_dir;
+    int32_t     hot_slots;
+    int32_t     lanes_per_node;
+    int32_t     prestash_k;
+    int32_t     dyn_swaps;
+    int32_t     engram_cache_gib;
+    int32_t     engram_workers;
+    int32_t     host_kv_gib;
+    int32_t     enable_vision;
+    int32_t     no_warmup;
+    uint32_t    flags;
+} ds41_rt_config_t;
+
+typedef struct ds41_rt_image_input_s {
+    const uint8_t* raw_bytes;           /* encoded PNG/JPEG/WebP/GIF bytes (optional) */
+    size_t         raw_len;
+    const char*    mime_type;           /* e.g. "image/png", "image/jpeg" */
+    const uint8_t* rgb_bytes;           /* canonical RGB8 pixels [height * width * 3] */
+    uint32_t       width;
+    uint32_t       height;
+    uint8_t        sentinel_id[32];     /* [0]=0xFE, [1..31]=248-bit blake3 RGB digest */
+    uint32_t       placeholder_pos;     /* token index of <image> placeholder in prompt */
+} ds41_rt_image_input_t;
+
+typedef struct ds41_rt_request_s {
+    const uint32_t*              prompt_tokens;
+    size_t                       num_prompt_tokens;
+    const uint64_t*              message_boundaries;
+    size_t                       num_message_boundaries;
+    const ds41_rt_image_input_t* images;
+    size_t                       num_images;
+    uint32_t                     max_new_tokens;
+    float                        temperature;
+    float                        top_p;
+    uint64_t                     seed;
+    int32_t                      top_logprobs;
+    uint8_t                      want_logprobs;
+    uint8_t                      ignore_eos;
+    uint8_t                      is_thinking;
+    uint8_t                      reserved;
+    const char*                  cache_salt;
+} ds41_rt_request_t;
+
+typedef struct ds41_rt_event_s {
+    uint32_t    kind;                   /* DS41_RT_EV_* */
+    uint32_t    token_id;
+    float       logprob;
+    uint64_t    reused_prompt_tokens;
+    uint64_t    ts_ns;
+    uint32_t    finish_reason;          /* DS41_RT_FINISH_* */
+    uint32_t    generated_tokens;
+    const char* error_msg;
+} ds41_rt_event_t;
+
+/* Callback invoked inline on each generated token with zero intermediate buffering.
+ * Return 0 to continue streaming, non-zero to cancel generation cleanly. */
+typedef int (*ds41_rt_event_cb_t)(void* user_ctx, const ds41_rt_event_t* ev);
+
+typedef ds41_status_t (*ds41_rt_open_fn)(
+    const ds41_rt_config_t* cfg,
+    ds41_rt_handle_t**      out_handle
+);
+
+typedef ds41_status_t (*ds41_rt_self_check_fn)(
+    ds41_rt_handle_t* handle,
+    char*             out_json,
+    size_t            out_cap
+);
+
+typedef ds41_status_t (*ds41_rt_generate_stream_fn)(
+    ds41_rt_handle_t*        handle,
+    const ds41_rt_request_t* req,
+    ds41_rt_event_cb_t       cb,
+    void*                    user_ctx
+);
+
+typedef ds41_status_t (*ds41_rt_metrics_json_fn)(
+    ds41_rt_handle_t* handle,
+    char*             out_json,
+    size_t            out_cap
+);
+
+typedef ds41_status_t (*ds41_rt_reset_cache_fn)(ds41_rt_handle_t* handle);
+typedef void (*ds41_rt_close_fn)(ds41_rt_handle_t* handle);
+
 #ifdef __cplusplus
 }
 #endif

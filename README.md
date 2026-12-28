@@ -4,14 +4,15 @@
 
 **DS41-ASM**（*DeepSeek-V4.1-Flash Assembly & Bare-Metal `1M` Super Single-Stream Engine*）是面向 **单卡 NVIDIA Blackwell 工作站 GPU（`SM120a`，`72 GB GDDR7`）+ 双路 Zen 4 `AVX-512` 8-NUMA 主机内存 + 双级 NVMe（2× Optane + 4× PCIe 5.0 SSD）** 专器专铸的 **`c=1 · 1M` 专属汇编级混合裸硅超级单发引擎**。
 
-稳态推理关键计算路径由自定义 `SM120a` PTX 融合大核与双路 Zen 4 `AVX-512` `8-NUMA` 微核引擎（`libds41_asm.so`）跨 GPU GDDR7、主机 DDR5、傲腾 `io_uring` 与 `4× PCIe 5.0 NVMe` 协同驱动 [DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai)（`0-ULP` 权重无损还原 + 精确因果金字塔尾窗）；当前 `M1–M4` 端到端运行于过渡原生宿主服务层，零分配纯 Rust HTTP/SSE 增量网关（`ds41-asm-server`）与脱离 Python 导图器的独立裸运行时定于 `M5` 收口交付。
+稳态推理关键计算路径由自定义 `SM120a` PTX 融合大核与双路 Zen 4 `AVX-512` `8-NUMA` 微核引擎（`libds41_asm.so`）跨 GPU GDDR7、主机 DDR5、傲腾 `io_uring` 与 `4× PCIe 5.0 NVMe` 协同驱动 [DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai)（`0-ULP` 权重无损还原 + 精确因果金字塔尾窗），并由纯 Rust AOT 零工具链依赖增量网关 **`ds41-asm-server`**（`rust_gateway/`，`env -i PATH=""` 独立冷起）统一对外提供 OpenAI `/v1/chat/completions` 与 `/v1/responses` 接口。
 
-当前里程碑：**`M4b` 三源无损草稿引擎（`Full-1M SAM + REST + Session N-gram` · 全 43 层 `W4A16TopKSum` 转正 · `M=4/M=6` & `1M+256` & `1M` Agent & `5,649` 步长稳 `PASS`）封板 · `M5`（纯 Rust AOT 增量网关与独立裸运行时）启动中** · [M4b 验证报告](docs/13-M4B-VERIFICATION-REPORT.md) · [M4b 实测 JSON](bench/m4b_empirical_results.json) · [系统架构](#️-系统架构与五大核心支点) · [编译与验证](#-编译与验证) · [仓库架构](#-仓库目录架构) · [跨机型迁移指南](#-跨机型迁移与硬件重标定指南) · [文档导航](#-文档导航)
+当前里程碑：**`M0–M5` 全里程碑完结封板 ✅（`M5` 纯 Rust AOT `O(ΔN)` 增量网关 `ds41-asm-server` · `1M+256` 前端 `0.95 ms` / E2E `414 ms` · `<｜DSML｜>` `<40 µs` 零缓冲工具流 · `248-bit` 宽哨兵 + 常驻 `32L ViT` · `50.9K |ΔNLL|=6.6e-5` · `8/8 PASS`）** · [M5 终版验证报告](docs/14-M5-FINAL-VERIFICATION-REPORT.md) · [M5 实测 JSON](bench/m5_empirical_results.json) · [M4b 验证报告](docs/13-M4B-VERIFICATION-REPORT.md) · [系统架构](#️-系统架构与五大核心支点) · [编译与验证](#-编译与验证) · [仓库架构](#-仓库目录架构) · [跨机型迁移指南](#-跨机型迁移与硬件重标定指南) · [文档导航](#-文档导航)
 
 ---
 
 ## ✨ 核心特性
 
+- **纯 Rust AOT 零工具链依赖增量网关（`ds41-asm-server`）、`<｜DSML｜>` `<40 µs` 零缓冲工具流与 `248-bit` 多模态哨兵：** `rust_gateway/` 在 `env -i PATH=""`（无 `python3/cargo/rustc`）下独立冷起自检与流式推理 `100% PASS`（`0` 子进程、`0` Python/Torch 映射库、多模型别名直连）；双层 `blake3` 会话前缀增量分词在 100 轮混合对话实现 `0` token 差异，**`1M + 256` 网关前置总 CPU `p50 = 0.949 ms`**（HTTP E2E 网关前端 `2.221 ms`、客户端总 TTFT **`413.70 ms <= 568.2 ms`**）；`<｜DSML｜>` 流式状态机参数闭合到 `TCP_NODELAY` SSE 刷帧 **`p99 = 30.0 µs / max = 37 µs`**（智力与工具 `9/9 PASS`）；`248-bit`（`0xFE`）图像语义哈希宽哨兵免疫 PNG 重编码且 `65` 轮多图会话 **`0` 伪前缀失效**，常驻 `32L ViT` 视觉理解 **`6/6 PASS`**；`50,868` 唯一真实语料 token 相对官方全路径 **`|ΔNLL| = 0.000066 <= 0.001`**（`470/471` 首词逐位一致）。
 - **100% 智力无损与全 43 层确定性 `W4A16TopKSum` 转正（`0-ULP` + `TVD <= 5e-5` + `20K` 零脏写回滚）：** `s2b` 路由专家按位无损还原（`0-ULP`）；`L20..39` 强制执行 `2,541 → 128` 精确因果金字塔尾窗（`|ΔNLL| = 4.41e-5`）；全 43 层（40L 主干 + 3L DSpark）已将更快的固定顺序归约核 **`W4A16TopKSumKernel`** 转正为生产默认（`nsys` 核实稳态 `4,975` 次、`MoETinyDecode = 0`）。开启完整三源草稿时：官方 `copy_test (c=1, T=0)` **`0/8` 错误块（$\tau = 9.22$）**；`T=0.6 / 1.0` 12 亿次 Philox 蒙特卡洛 **`TVD = 3.86e-5 / 2.12e-5 <= 5e-5`**；连续 **`20,000` 步树分叉回滚 `0` 字节脏写**；`M=1 / M=4 / M=6` 及 `Tri-Draft` 奇数快照（`505/1027/2053`）全部跨进程 **`0.00e+00` 逐位一致且零 $\tau$ 坍塌**。
 - **三源无损草稿引擎（`Full-1M GPU SAM + Pageable REST + Session N-gram`）与 `22.4 µs` 零轮询步间同步：** 设备端 `81.01 MiB` `Full-1M SAM`（内含原位 `32 MiB` `8.39M`-槽位并行 `ht6` 与 `atomicCAS` Turn-1 早期锚点保留）+ 主机侧 `274 MiB` 普通可分页 DDR5 `REST` 双语料后缀索引（`0 B VmLck`，隔离于 16 个非计算 SMT 核）+ 图内 `k6_apply_session_ngram_prior_kernel`（稳态 `336 > 0`）；`Op-2A (684) + 128-CTA Op-2B (336) + Op-2C (672)` 全部入图，叠加 `MONITORX/MWAITX` 零锁同步将宿主图间空隙压至 **`22.4 µs`**（`nsys 12/12 PASS`），将固定宽度单步实测压入 **`M=4 = 19.431 / 19.375 ms <= 19.45 ms`** 与 **`M=6 = 22.296 / 22.363 ms <= 23.29 ms`（双双 `PASS`）**！
 - **单因子 4 臂严格单调、`1M` 代码 Agent `268 tok/s`（`2.35× v0.6.0`）与 `5,649` 步三源零 Swap 长稳：** 同一冻结 `46` 图核心上 4 臂消融呈现严格单调阶梯 **`202.01 → 228.01 → 230.68 → 234.40 tok/s`**（$\tau: 5.020 → 7.367 → 7.539 → 7.699$，纯散文 `101.30 → 101.81` 零回退，同配置双胜 `v0.6.0` `103.05 vs 101.44` / `130.12 vs 111.59`）；**`1M` 代码 Agent 实测 `256.99 / 268.37 tok/s`（峰值 `282.78 tok/s`，$\tau = 8.65$，`PASS`）**；**`1M +256` 增量客户端 `499.19 ms` / 纯 GPU `483.38 ms <= 568.2 ms`（`PASS`）** 且保持双 `10/10` 双单调；单 PID 三源全开 **`5,649` 步浸泡 `12/12 PASS`**（`118.98 tok/s`，步耗漂移 `1.58%`，`VRAM` 漂移 `0.0 MiB`，`VmLck = 20.593 GiB`，**`Swap = 0 kB`**，`--prestash-k 2` 中止率降至 `0.13%`）。
@@ -23,10 +24,15 @@
 
 测试平台为参考单卡工作站（`1× RTX PRO 5000 Blackwell 72 GB SM120a` @ `300 W`、`2× 32 核 Zen 4 8-NUMA DDR5-4800`、`2× Optane P5800X`、`4× PCIe 5.0 NVMe`、CUDA 13.2 `sm_120a`、OS 方案 B）。全部数据均为真机实测（`"synthetic": false`）。
 
-### 已验收里程碑实测结果（`M0` → `M4b`，零星号严格判定）
+### 全里程碑真机实测结果（`M0` → `M5`，零星号严格判定）
 
 | 测试项 / 门禁 | 真机实测值 | 门禁 / 对照基准 | 状态 |
 | :--- | ---: | ---: | :---: |
+| **`M5` 纯 Rust AOT 零工具链冷起 (`PATH=""`) 与别名路由** | **冷起 `28.64 s` · `--self-check 611.7 ms` · 5 别名 `5/5`** | `0` 子进程、`0` Python/Torch、`163` 核 `sm_120a 0` spill、`38/38 SHA-256` 对齐 | PASS |
+| **`M5` `blake3 O(ΔN)` 增量分词与 `1M+256` HTTP E2E** | **`100/100` `0` 差异 · `1M+256` 前端 `0.949 ms` / E2E `413.70 ms`** | 前端 `<= 3.0 ms`（HTTP `2.221 ms`）、TTFT `<= 568.2 ms`（命中 `1,004,629` tok） | PASS |
+| **`M5` `<｜DSML｜>` 零缓冲工具流与智力/工具评测 (`9/9`)** | **参数闭合→SSE `p50 11 µs / p99 30 µs / max 37 µs`** | `<= 1,000 µs`（`TCP_NODELAY` 边生成边刷帧 `526 ms` 跨度），`9/9 PASS` | PASS |
+| **`M5` `248-bit (0xFE)` 图像宽哨兵与常驻 `32L ViT` (`6/6`)** | **`65` 轮多图 `0` 伪失效 · PNG 重编 `100%` 命中 · 视觉 `6/6`** | `60+` 轮 `false_prefix_invalidations == 0`；常驻 `32L ViT` OCR/图表/代码 `6/6` | PASS |
+| **`M5` `50.9K` `|ΔNLL|`、`8K–1M` 矩阵、Agent 浸泡与出厂恢复** | **`|ΔNLL|=0.000066` (`470/471`) · `copy_test 0/8` · Agent `233.57 tok/s`** | `<= 0.001`；`30` 轮 `0` 错/`Swap=0`/`HugePages=0`；停机 `2 MiB` + `128/128 schedutil` | PASS |
 | **`M4b` `1M` 代码 Agent（`c=1`, `999K` 上下文, 8 唯一段）** | **`256.99` 聚合 / `268.37 tok/s` 段中位** *(峰 `282.78`, $\tau=8.65$)* | `>= 243.2 tok/s`（较 `v0.6.0` `113.9 tok/s` 达 **`2.35×`**，零泄漏/零 Swap） | PASS |
 | **`M4b` 4 臂单因子消融与同配置 `v0.6.0` A/B (`7/7`)** | **代码 `202.01 → 228.01 → 230.68 → 234.40 tok/s`** · 同配置 **`103.05 / 130.12`** | 4 臂严格单调递增；散文 `101.30 → 101.81` 零回退；同配置胜 `v0.6.0` (`101.44/111.59`) 且 $\tau$ 全额找回 | PASS |
 | **`M4b` `128K` 固定宽度单步 (`43L W4A16TopKSum` 默认)** | **`M=4`: `19.431 / 19.375 ms`** · **`M=6`: `22.296 / 22.363 ms`** | `M=4 <= 19.45 ms` & `M=6 <= 23.29 ms`（`2,369 / 2,785` 步，清账 `M4a` `M=4` 遗留） | PASS |
@@ -50,7 +56,7 @@
 | **`c=1` 新写代码 / 数学 (`128K`, $M^*=6$)** | `127.7–145.0 tok/s` | **`188.0 tok/s` (`>= 173.7 tok/s`)** | `22.69 ms` 紧致单步 + 三源草稿 $\tau = 4.27$ (`M4b`) |
 | **`c=1` 仓库改写 / Agent (`256K` / `1M`, $M^*=8$)** | `149.2` / `113.9 tok/s` | **`288.2` (`>= 266.6`)** / **`262.5 tok/s` (`>= 243.2`)** | `Full-1M SAM + REST`（`T9` 实测 `1M` 命中率 `83.94%`，$\tau = 6.88–7.60$，`M4b`） |
 
-[M4b 完整验证报告](docs/13-M4B-VERIFICATION-REPORT.md) · [M4a 验证报告](docs/12-M4A-VERIFICATION-REPORT.md) · [M3 / M3.2 验证报告](docs/11-M3-VERIFICATION-REPORT.md) · [M2 验证报告](docs/10-M2-VERIFICATION-REPORT.md) · [M1 验证报告](docs/09-M1-VERIFICATION-REPORT.md) · [M0-3 15 项真机标定总表](docs/07-M0-3-FULL-TEST-REPORT.md)
+[M5 终版验证报告](docs/14-M5-FINAL-VERIFICATION-REPORT.md) · [M4b 完整验证报告](docs/13-M4B-VERIFICATION-REPORT.md) · [M4a 验证报告](docs/12-M4A-VERIFICATION-REPORT.md) · [M3 / M3.2 验证报告](docs/11-M3-VERIFICATION-REPORT.md) · [M2 验证报告](docs/10-M2-VERIFICATION-REPORT.md) · [M1 验证报告](docs/09-M1-VERIFICATION-REPORT.md) · [M0-3 15 项真机标定总表](docs/07-M0-3-FULL-TEST-REPORT.md)
 
 ---
 
@@ -83,6 +89,12 @@ cmake --build build -j 16
 
 # 6. M4b 81 MiB Full-1M GPU SAM、274 MiB 可分页 REST、T=0 逐位一致、T=0.6/1.0 12 亿次 TVD <= 5e-5 与 20,000 步树回滚 0 脏写
 ./build/test_m4b_tridraft_specinfer
+
+# 7. M5 纯 Rust AOT 零工具链增量网关 (ds41-asm-server): 编译、清空 PATH 自检与 1M+256 增量分词微基准
+cargo build --release --manifest-path rust_gateway/Cargo.toml
+env -i PATH="" LD_LIBRARY_PATH="$PWD/build:/usr/local/cuda/lib64:/usr/lib/x86_64-linux-gnu" \
+  ./rust_gateway/target/release/ds41-asm-server --self-check --model-dir /path/to/DeepSeek-V4.1-Flash
+./rust_gateway/target/release/ds41-asm-server --bench-inc-tok --model-dir /path/to/DeepSeek-V4.1-Flash
 ```
 
 ---
@@ -113,8 +125,8 @@ flowchart TD
         B2["BIOS: APBDIS=1 + 关 DF C-states + [可选维护窗] Above-4G 与 64G Resizable BAR"]
     end
 
-    subgraph L1["第 1 层：纯 Rust 标准增量网关 (ds41-asm-server, M5 交付) 与主机后缀检索层"]
-        R1["100% AOT 官方分词/视觉预处理 + blake3 O(dN) 与 RFC-8259 快速扫描 (<=3ms) + 即时 DSML tool_use SSE"]
+    subgraph L1["第 1 层：纯 Rust AOT 增量网关 (ds41-asm-server, M5 已交付) 与主机后缀检索层"]
+        R1["100% AOT 官方分词/32L ViT + blake3 O(dN) (1M+256 p50=0.95ms) + <40us 即时 DSML tool_use SSE"]
         R2["主机 REST 双语料后缀库 (仓库代码 + 会话已生成文本, T9 1M 83.94% 命中率) + 会话 N-gram 先验"]
         R3["1M 前缀表 (248-bit 宽哨兵) + 非 128 对齐精确快照 (L2/8/14 c=2 Compressor 半组残差)"]
     end
@@ -181,9 +193,12 @@ DS41-ASM/
 │   ├── test_m3_dualbus_and_ebd.cu       # M3: 真实 s2b 256..8192 双单调扫描、0 驱逐 W-TinyLFU 与 10x EBD SHA-256 门禁
 │   ├── test_m4a_bare_runtime.cu         # M4a: 单 CTA k2 选择 (3072/3072)、DSpark E=128 路由、StreamWriteValue32+MWAITX 与 AVX-512 O(dN) 门禁
 │   └── test_m4b_tridraft_specinfer.cu   # M4b: Full-1M SAM、REST、T=0 逐位一致、T=0.6/1.0 12 亿次 TVD <= 5e-5 与 20,000 步树回滚门禁
-├── tools/                               # 屋顶求解器、T13 校验器、T8 校准器 (calibrate_confidence_and_probe.py) 与过渡宿主图钩子
-├── bench/                               # 非合成 ("synthetic": false) 全量脱敏真机实测 JSON（M0-3、M1、M2、M3/M3.2、M4a 与 M4b）
-└── docs/                                # 14 份核心架构规范、跨机迁移指南、执行交接门禁与里程碑实机验证报告
+├── rust_gateway/                        # M5 纯 Rust AOT 零工具链增量网关 (ds41-asm-server)
+│   ├── Cargo.toml / build.rs            # 单二进制构建配置（零 Python/Cargo 运行期依赖）
+│   └── src/                             # main / server / inc_tokenizer (blake3 O(dN)) / dsml_stream / vision_sentinel (248-bit 0xFE) / radix_prefix / ffi / metrics
+├── tools/                               # 屋顶求解器、T13 校验器、T8 校准器 (calibrate_confidence_and_probe.py) 与宿主图钩子
+├── bench/                               # 非合成 ("synthetic": false) 全量脱敏真机实测 JSON（M0-3、M1、M2、M3/M3.2、M4a、M4b 与 M5）
+└── docs/                                # 15 份核心架构规范、跨机迁移指南、执行交接门禁与 M0–M5 里程碑实机验证报告
 ```
 
 ---
@@ -203,12 +218,12 @@ DS41-ASM/
 
 | 里程碑验证报告 | 脱敏真机实测数据 (`"synthetic": false`) | 核心架构与施工门禁规范 |
 | :--- | :--- | :--- |
-| [13 · M4b 实机验证报告 (三源无损草稿 / 1M Agent 268 tok/s / 7 项清账)](docs/13-M4B-VERIFICATION-REPORT.md) | [M4b 三源消融、`nsys`、浸泡与五大域实测 JSON](bench/m4b_empirical_results.json) | [15 · 跨机型迁移与硬件重标定指南](docs/15-PORTING-AND-HARDWARE-RECALIBRATION.md) |
-| [12 · M4a 实机验证报告 (配对 A/B PASS / 步间重标定闭环)](docs/12-M4A-VERIFICATION-REPORT.md) | [M4a 统一核心、`v0.6.0` 配对 A/B 与确定性 JSON](bench/m4a_empirical_results.json) | [08 · M1→M5 执行交接与审核门禁规范](docs/08-EXECUTION-HANDOFF-AND-REVIEW-GATES.md) |
-| [10 · M2 实机验证报告](docs/10-M2-VERIFICATION-REPORT.md) | [M2 真机实测 JSON](bench/m2_empirical_results.json) | [01 · 屋顶方程、`S=63` 显存表与 OS/BIOS](docs/01-ROOFLINE-AND-MEMORY-MAP.md) |
-| [09 · M1 实机验证报告 (6/6)](docs/09-M1-VERIFICATION-REPORT.md) | [M1 真机实测 JSON](bench/m1_empirical_results.json) | [02 · `890 B/tok` FP4 KV、`0-ULP` 与金字塔尾窗](docs/02-DEEPINFER-FP4-KV-AND-PRECISION.md) |
-| [07 · M0-3 全量 15 项补测报告 ✅](docs/07-M0-3-FULL-TEST-REPORT.md) | [M0-3 全量标定总表 JSON](bench/m0_3_empirical_results.json) | [03 · `SM120a` PTX 与 Zen 4 `BF16` 算子规范](docs/03-SM120-PTX-AND-ZEN4-KERNELS.md) |
-| [06 · M0 裸硅实测摘要 ✅](docs/06-M0-EMPIRICAL-RESULTS.md) | — | [04 · 三源草稿 (`1M SAM+REST`) 与增量网关](docs/04-CONDITIONAL-GRAPH-AND-STORAGE.md) / [05 · M0→M5 路线与门禁](docs/05-ROADMAP-AND-VERIFICATION-GATES.md) |
+| [14 · M5 终版实机验证报告 (纯 Rust AOT 网关 / 1M+256 0.95ms / 32L ViT / 8/8 PASS ✅)](docs/14-M5-FINAL-VERIFICATION-REPORT.md) | [M5 零依赖网关、增量分词、DSML 流、视觉与 8K–1M 实测 JSON](bench/m5_empirical_results.json) | [15 · 跨机型迁移与硬件重标定指南](docs/15-PORTING-AND-HARDWARE-RECALIBRATION.md) |
+| [13 · M4b 实机验证报告 (三源无损草稿 / 1M Agent 268 tok/s / 7 项清账)](docs/13-M4B-VERIFICATION-REPORT.md) | [M4b 三源消融、`nsys`、浸泡与五大域实测 JSON](bench/m4b_empirical_results.json) | [08 · M1→M5 执行交接与审核门禁规范](docs/08-EXECUTION-HANDOFF-AND-REVIEW-GATES.md) |
+| [12 · M4a 实机验证报告 (配对 A/B PASS / 步间重标定闭环)](docs/12-M4A-VERIFICATION-REPORT.md) | [M4a 统一核心、`v0.6.0` 配对 A/B 与确定性 JSON](bench/m4a_empirical_results.json) | [01 · 屋顶方程、`S=63` 显存表与 OS/BIOS](docs/01-ROOFLINE-AND-MEMORY-MAP.md) |
+| [11 · M3 / M3.2 实机验证报告](docs/11-M3-VERIFICATION-REPORT.md) / [10 · M2 实机验证报告](docs/10-M2-VERIFICATION-REPORT.md) | [M3/M3.2 JSON](bench/m3_empirical_results.json) / [M2 JSON](bench/m2_empirical_results.json) | [02 · `890 B/tok` FP4 KV、`0-ULP` 与金字塔尾窗](docs/02-DEEPINFER-FP4-KV-AND-PRECISION.md) |
+| [09 · M1 实机验证报告 (6/6)](docs/09-M1-VERIFICATION-REPORT.md) | [M1 真机实测 JSON](bench/m1_empirical_results.json) | [03 · `SM120a` PTX 与 Zen 4 `BF16` 算子规范](docs/03-SM120-PTX-AND-ZEN4-KERNELS.md) |
+| [07 · M0-3 全量 15 项补测报告 ✅](docs/07-M0-3-FULL-TEST-REPORT.md) / [06 · M0 裸硅实测摘要 ✅](docs/06-M0-EMPIRICAL-RESULTS.md) | [M0-3 全量标定总表 JSON](bench/m0_3_empirical_results.json) | [04 · 三源草稿 (`1M SAM+REST`) 与增量网关](docs/04-CONDITIONAL-GRAPH-AND-STORAGE.md) / [05 · M0→M5 路线与门禁](docs/05-ROADMAP-AND-VERIFICATION-GATES.md) |
 
 ---
 

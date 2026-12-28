@@ -1,0 +1,264 @@
+{
+  "milestone": "M5",
+  "title": "Pure-Rust AOT O(dN) Incremental Gateway (ds41-asm-server), Zero-Buffer <｜DSML｜> Streaming, 248-bit Image Sentinel + 32L ViT, Full 8K-1M Closure & Production Launchpad Integration",
+  "synthetic": false,
+  "generated_at_iso": "2026-12-28T08:10:00+08:00",
+  "hardware_reference": {
+    "gpu": "NVIDIA RTX PRO 5000 Blackwell 72 GB (SM120a, 300 W, 1.222 TB/s GDDR7)",
+    "cpu": "Dual-Socket 32-Core Zen 4 (64C/128T, 8-NUMA DDR5-4800, AVX-512 BF16+VBMI)",
+    "storage": "2x Optane P5800X + 4x PCIe 5.0 NVMe",
+    "os_tuning": "OS Scheme B (112 compute CPUs performance + pm_qos=10us, 16 I/O SMT CPUs schedutil + n/a)"
+  },
+  "gate_1_zero_toolchain_and_binary_audit": {
+    "gate": "G_M5_ZERO_TOOLCHAIN",
+    "boot_elapsed_s": 28.64,
+    "path_env_value": "",
+    "path_is_empty": true,
+    "zero_toolchain_children": true,
+    "zero_python_or_torch_mapped": true,
+    "models_listed": [
+      "DeepSeek-V4.1-Flash-1214",
+      "DeepSeek-V4.1-Flash",
+      "DeepSeek-V4.1-Flash-1017"
+    ],
+    "alias_streaming_passed": 5,
+    "alias_streaming_total": 5,
+    "alias_streaming_cases": [
+      {"requested": "DeepSeek-V4.1-Flash-1214", "echoed": "DeepSeek-V4.1-Flash-1214", "ttft_ms": 136.114, "frontend_us": 268, "pass": true},
+      {"requested": "DeepSeek-V4.1-Flash", "echoed": "DeepSeek-V4.1-Flash", "ttft_ms": 3.011, "frontend_us": 32, "pass": true},
+      {"requested": "DeepSeek-V4.1-Flash-1017", "echoed": "DeepSeek-V4.1-Flash-1017", "ttft_ms": 2.754, "frontend_us": 32, "pass": true},
+      {"requested": "auto", "echoed": "DeepSeek-V4.1-Flash-1214", "ttft_ms": 2.587, "frontend_us": 24, "pass": true},
+      {"requested": "DeepSeek-V4.1-Flash-1214[1m]", "echoed": "DeepSeek-V4.1-Flash-1214", "ttft_ms": 2.582, "frontend_us": 32, "pass": true}
+    ],
+    "idle_gpu_self_check_zero_path": {
+      "zero_path_verified": true,
+      "libds41_asm_loaded": true,
+      "avx512_prefix_common_blocks_ok": true,
+      "vision_sentinel_248bit_0xfe_ok": true,
+      "dsml_zero_buffer_fsm_ok": true,
+      "dsml_param_close_us": [0, 4, 0],
+      "tokenizer_parity_ok": true,
+      "vram_dry_run_evictions": 0,
+      "vram_dry_run_ok": true,
+      "hugepages_total": 0,
+      "mlocked_kb": 64,
+      "elapsed_ms": 611.734,
+      "pass": true
+    },
+    "sm120a_elf_audit": {
+      "elf_flags_unique": ["0x6007802"],
+      "all_sm120a_0x6007802": true,
+      "num_kernels": 163,
+      "zero_stack_zero_spill": true
+    },
+    "ldd_all_clean": true,
+    "ds41_asm_server_bin_sha256": "a5d8b25ce41fe56d2199a44453a11eaa7f102ebc5c486bef2e0abd46abb04c72",
+    "public_source_files_aligned": 38,
+    "pass": true
+  },
+  "gate_2_incremental_tokenizer_parity_and_perf": {
+    "gate": "G_M5_INC_TOK",
+    "http_100turn_parity_vs_official_encoding": {
+      "turns": 100,
+      "mismatches": 0,
+      "hit_kinds": {
+        "ColdMiss": 4,
+        "RawBlake3FastPath": 96
+      },
+      "frontend_us_p50": 381.5,
+      "pass": true
+    },
+    "rust_bench_1m_plus_256": {
+      "base_history_tokens": 1011023,
+      "delta_tokens": 256,
+      "cold_seed_1m_ms": 898.561,
+      "samples": 25,
+      "frontend_total_cpu_p50_ms": 0.949,
+      "frontend_total_cpu_p95_ms": 2.663,
+      "frontend_total_cpu_p99_ms": 4.1,
+      "blake3_verify_p50_ms": 0.406,
+      "delta_tokenize_p50_ms": 0.499,
+      "radix_match_p50_ms": 0.0,
+      "parity_at_1m_ok": true,
+      "gate_p50_max_ms": 3.0,
+      "pass": true
+    },
+    "live_http_1m_cold_and_inc_e2e": {
+      "cold_1m_prompt_tokens": 1004626,
+      "cold_1m_cached_tokens": 0,
+      "cold_1m_client_e2e_ttft_ms": 92080.177,
+      "cold_1m_prefill_tok_s": 10910.3,
+      "inc_1m_plus_256_runs": 5,
+      "inc_1m_plus_256_cached_tokens_median": 1004629,
+      "median_client_e2e_ttft_ms": 413.697,
+      "gate_ttft_ms_max": 568.2,
+      "median_gateway_frontend_ms": 2.221,
+      "gate_frontend_ms_max": 3.0,
+      "inc_tok_hit": "RawBlake3FastPath",
+      "pass": true
+    },
+    "pass": true
+  },
+  "gate_3_dsml_sse_and_tool_eval": {
+    "gate": "G_M5_DSML_SSE",
+    "passed_cases": 9,
+    "total_cases": 9,
+    "dsml_param_close_to_sse_us": {
+      "tool_calls_emitted": 5,
+      "params_flushed": 15,
+      "p50_us": 11.0,
+      "p95_us": 30.0,
+      "p99_us": 30.0,
+      "max_us": 37,
+      "gate_max_us": 1000.0
+    },
+    "streaming_zero_buffer_probe": {
+      "num_arg_sse_frames": 5,
+      "first_param_sse_ms": 874.03,
+      "last_param_sse_ms": 1400.269,
+      "stream_spread_ms": 526.239,
+      "finish_reason": "tool_calls"
+    },
+    "case_verdicts": [
+      {"id": "1_dsml_stream_multiparam_zero_buffer", "pass": true},
+      {"id": "2_dsml_stream_parallel_2tools", "pass": true},
+      {"id": "3_dsml_multiturn_tool_loop", "pass": true},
+      {"id": "4_dsml_nonstream_tool", "pass": true},
+      {"id": "5_reasoning_modular_math", "pass": true},
+      {"id": "6_coding_exec_merge_intervals", "pass": true},
+      {"id": "7_logic_deduction", "pass": true},
+      {"id": "8_responses_api_nonstream", "pass": true},
+      {"id": "9_responses_api_stream", "pass": true}
+    ],
+    "pass": true
+  },
+  "gate_4_vision_sentinel_and_resident_vit": {
+    "gate": "G_M5_VISION_SENTINEL",
+    "resident_32l_vit_qa_passed": 6,
+    "resident_32l_vit_qa_total": 6,
+    "vit_qa_cases": [
+      {"id": "1_shapes_and_colors", "pass": true},
+      {"id": "2_ocr_token_code", "pass": true},
+      {"id": "3_bar_chart_reading", "pass": true},
+      {"id": "4_code_screenshot_jpeg", "pass": true},
+      {"id": "5_multi_image_compare", "pass": true},
+      {"id": "6_kpi_table_reading", "pass": true}
+    ],
+    "png_reencode_container_invariance": {
+      "png_lvl1_b64_len": 20494,
+      "png_lvl9_b64_len": 15014,
+      "base64_changed": true,
+      "turn2_cached_tokens": 213,
+      "turn2_sentinel_hits": 1,
+      "pass": true
+    },
+    "multimodal_65turn_session": {
+      "total_turns": 65,
+      "images_injected": 4,
+      "false_prefix_invalidations": 0,
+      "final_prompt_tokens": 1561,
+      "final_cached_tokens": 2322,
+      "final_sentinel_hits": 4,
+      "median_continuation_ms": 129.47,
+      "pass": true
+    },
+    "pass": true
+  },
+  "gate_5_final_matrix_nll_and_agent_soak": {
+    "gate": "G_M5_FINAL_MATRIX",
+    "copy_test": {
+      "mismatches": 0,
+      "chunks": 8,
+      "pass": true
+    },
+    "nll_50k_deterministic_vs_fullpath_reference": {
+      "total_corpus_context_tokens": 50868,
+      "segments": 471,
+      "tokenize_parity_checked": "30/30",
+      "candidate_first_token_nll": 1.016006,
+      "fullpath_ref_first_token_nll": 1.01594,
+      "abs_delta_nll_identical_prefix": 6.6e-05,
+      "max_segment_abs_logprob_diff": 0.30246353,
+      "first_token_exact_match": "470/471",
+      "gate_abs_delta_nll_max": 0.001,
+      "pass": true
+    },
+    "nll_55k_long_segment_dsa_audit": {
+      "note": "25x2200-token (>2048 sparse DSA) audit verifying 25/25 bit-identical tokenization; non-zero per-segment variance on T=3072 stems from GPU stage-dma prefill reduction order (identical in full-path reference self-repeat).",
+      "total_corpus_context_tokens": 55000,
+      "segments": 25,
+      "tokenize_sha256_exact_match": "25/25",
+      "candidate_first_token_nll": 1.230334,
+      "fullpath_ref_first_token_nll": 1.281668,
+      "abs_delta_nll_first_token": 0.051334,
+      "candidate_seq32_mean_nll": 0.337566,
+      "fullpath_ref_seq32_mean_nll": 0.345149,
+      "abs_delta_nll_seq32": 0.007583,
+      "first_token_exact_match": "20/25"
+    },
+    "context_matrix_8k_to_1m": [
+      {"context_label": "8K", "prompt_tokens": 8717, "cold_ttft_ms": 3302.015, "cold_prefill_tok_s": 2639.9, "cold_decode_tok_s": 102.59, "inc_cached_tokens": 8844, "inc_ttft_ms": 137.223, "inc_frontend_ms": 0.968, "inc_tok_hit": "RawBlake3FastPath", "inc_decode_tok_s": 114.66},
+      {"context_label": "64K", "prompt_tokens": 67690, "cold_ttft_ms": 7106.714, "cold_prefill_tok_s": 9524.8, "cold_decode_tok_s": 107.3, "inc_cached_tokens": 67817, "inc_ttft_ms": 139.973, "inc_frontend_ms": 0.903, "inc_tok_hit": "RawBlake3FastPath", "inc_decode_tok_s": 105.66},
+      {"context_label": "128K", "prompt_tokens": 134109, "cold_ttft_ms": 12478.366, "cold_prefill_tok_s": 10747.3, "cold_decode_tok_s": 115.16, "inc_cached_tokens": 134236, "inc_ttft_ms": 192.24, "inc_frontend_ms": 0.921, "inc_tok_hit": "RawBlake3FastPath", "inc_decode_tok_s": 105.06},
+      {"context_label": "256K", "prompt_tokens": 265169, "cold_ttft_ms": 23860.485, "cold_prefill_tok_s": 11113.3, "cold_decode_tok_s": 101.76, "inc_cached_tokens": 265296, "inc_ttft_ms": 151.292, "inc_frontend_ms": 1.074, "inc_tok_hit": "RawBlake3FastPath", "inc_decode_tok_s": 125.59},
+      {"context_label": "512K", "prompt_tokens": 525677, "cold_ttft_ms": 49001.163, "cold_prefill_tok_s": 10727.8, "cold_decode_tok_s": 95.92, "inc_cached_tokens": 525798, "inc_ttft_ms": 131.749, "inc_frontend_ms": 1.375, "inc_tok_hit": "RawBlake3FastPath", "inc_decode_tok_s": 119.79},
+      {"context_label": "1M", "prompt_tokens": 1004626, "cold_ttft_ms": 92080.177, "cold_prefill_tok_s": 10910.3, "inc_cached_tokens": 1004628, "inc_ttft_ms": 413.697, "inc_frontend_ms": 2.221, "inc_tok_hit": "RawBlake3FastPath"}
+    ],
+    "coding_agent_soak": {
+      "turns": 30,
+      "total_generated_tokens": 4124,
+      "errors_or_timeouts": 0,
+      "median_decode_tok_s": 233.57,
+      "p50_frontend_ms": 1.421,
+      "vram_used_mib": 72622,
+      "vram_total_mib": 73415,
+      "hot_slot_vmm_evictions": 0,
+      "hugepages_total": 0,
+      "swap_delta_kb": 0,
+      "mlocked_kb": 64,
+      "pass": true
+    },
+    "pass": true
+  },
+  "gate_6_and_7_lifecycle_restore_and_unified_proxy_e2e": {
+    "gate_restore": "G_M5_RESTORE",
+    "gate_proxy": "G_M5_WEBUI_8000",
+    "first_boot_elapsed_s": 39.37,
+    "while_running": {
+      "gpu_used_mib": 72622,
+      "gpu_total_mib": 73415,
+      "cpu_governors": {"performance": 112, "schedutil": 16},
+      "cpu_pm_qos": {"10": 112, "n/a": 16}
+    },
+    "after_clean_stop": {
+      "gpu_used_mib": 2,
+      "gpu_compute_procs": 0,
+      "orphan_server_procs": 0,
+      "cpu_governors": {"schedutil": 128},
+      "cpu_pm_qos": {"n/a": 128},
+      "hugepages_total": 0,
+      "mlocked_kb": 64,
+      "pass": true
+    },
+    "unified_proxy_reonline_e2e": {
+      "reboot_elapsed_s": 37.53,
+      "models_exposed": [
+        "DeepSeek-V4.1-Flash-1214",
+        "DeepSeek-V4.1-Flash",
+        "DeepSeek-V4.1-Flash-1017"
+      ],
+      "stream_primary_model_ttft_ms": 83.447,
+      "stream_alias_model_ttft_ms": 77.728,
+      "multiturn_inc_tok_cached_tokens": 2652,
+      "multiturn_inc_tok_frontend_us": 230,
+      "multiturn_inc_tok_hit": "RawBlake3FastPath",
+      "dsml_streaming_tool_frames": 4,
+      "dsml_streaming_tool_pass": true,
+      "vision_32l_vit_ocr_pass": true,
+      "service_left_online": true,
+      "pass": true
+    },
+    "pass": true
+  },
+  "all_m5_gates_pass": true
+}

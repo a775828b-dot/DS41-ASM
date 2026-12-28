@@ -1,0 +1,30 @@
+[package]
+name = "ds41-asm-server"
+version = "0.5.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Pure-Rust AOT O(delta-N) incremental HTTP/SSE gateway and bare-metal runtime host for DS41-ASM (SM120a + Dual-Socket Zen 4 8-NUMA)"
+
+[[bin]]
+name = "ds41-asm-server"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+base64 = "0.22.1"
+blake3 = "1.8.5"
+futures-util = "0.3.33"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+libc = "0.2"
+memchr = "2.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+tokenizers = { version = "0.23.2", default-features = false, features = ["onig"] }
+tokio = { version = "1.53.1", default-features = false, features = ["rt-multi-thread", "net", "sync", "time", "macros", "signal"] }
+tokio-stream = "0.1.19"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
