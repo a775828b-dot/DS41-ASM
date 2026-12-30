@@ -412,19 +412,20 @@ unsafe fn repack_expert_node_range_mxfp4_b12x_avx512(
 
                 let tile_u_kt = w1_dst.add((nt_u * kt1 + kt) * 4096 + w_blk_u);
                 let tile_g_kt = w1_dst.add((nt_g * kt1 + kt) * 4096 + w_blk_g);
-                for r8 in 0..8usize {
-                    let p0 = gu_base.add((rb + r8) * gu_rb + gu_w_off + kt * 128);
-                    let p1 = gu_base.add((rb + r8 + 8) * gu_rb + gu_w_off + kt * 128);
-                    let p2 = gu_base.add((rb + r8 + 16) * gu_rb + gu_w_off + kt * 128);
-                    let p3 = gu_base.add((rb + r8 + 24) * gu_rb + gu_w_off + kt * 128);
-                    let row_off = r8 << 4;
-                    for k32 in 0..4usize {
-                        let bo = k32 * 32;
-                        let k_off = (k32 << 10) + row_off;
-                        let v0 = _mm256_loadu_si256(p0.add(bo) as *const __m256i);
-                        let v1 = _mm256_loadu_si256(p1.add(bo) as *const __m256i);
-                        let v2 = _mm256_loadu_si256(p2.add(bo) as *const __m256i);
-                        let v3 = _mm256_loadu_si256(p3.add(bo) as *const __m256i);
+                // M6: k32-outer / r8-inner emits 512B strictly contiguous _mm512_stream_si512 WC bursts (2 streams vs 8!)
+                for k32 in 0..4usize {
+                    let bo = k32 * 32;
+                    let k_base = k32 << 10;
+                    for r8 in 0..8usize {
+                        let p0 = gu_base.add((rb + r8) * gu_rb + gu_w_off + kt * 128 + bo);
+                        let p1 = gu_base.add((rb + r8 + 8) * gu_rb + gu_w_off + kt * 128 + bo);
+                        let p2 = gu_base.add((rb + r8 + 16) * gu_rb + gu_w_off + kt * 128 + bo);
+                        let p3 = gu_base.add((rb + r8 + 24) * gu_rb + gu_w_off + kt * 128 + bo);
+                        let k_off = k_base + (r8 << 4);
+                        let v0 = _mm256_loadu_si256(p0 as *const __m256i);
+                        let v1 = _mm256_loadu_si256(p1 as *const __m256i);
+                        let v2 = _mm256_loadu_si256(p2 as *const __m256i);
+                        let v3 = _mm256_loadu_si256(p3 as *const __m256i);
                         let t0 = _mm256_unpacklo_epi32(v0, v1);
                         let t1 = _mm256_unpacklo_epi32(v2, v3);
                         let t2 = _mm256_unpackhi_epi32(v0, v1);
@@ -526,19 +527,20 @@ unsafe fn repack_expert_node_range_mxfp4_b12x_avx512(
                 stream_u32x16(s_dst.add(16), &sd_hi);
 
                 let tile_kt = w2_dst.add((nt * kt2 + kt) * 4096 + w_blk);
-                for r8 in 0..8usize {
-                    let p0 = dn_base.add((rb + r8) * dn_rb + dn_w_off + kt * 64);
-                    let p1 = dn_base.add((rb + r8 + 8) * dn_rb + dn_w_off + kt * 64);
-                    let p2 = dn_base.add((rb + r8 + 16) * dn_rb + dn_w_off + kt * 64);
-                    let p3 = dn_base.add((rb + r8 + 24) * dn_rb + dn_w_off + kt * 64);
-                    let row_off = r8 << 4;
-                    for k32 in 0..4usize {
-                        let bo = k32 * 16;
-                        let k_off = (k32 << 10) + row_off;
-                        let v0 = _mm_loadu_si128(p0.add(bo) as *const __m128i);
-                        let v1 = _mm_loadu_si128(p1.add(bo) as *const __m128i);
-                        let v2 = _mm_loadu_si128(p2.add(bo) as *const __m128i);
-                        let v3 = _mm_loadu_si128(p3.add(bo) as *const __m128i);
+                // M6: k32-outer / r8-inner emits 1 single 512B contiguous _mm512_stream_si512 WC burst!
+                for k32 in 0..4usize {
+                    let bo = k32 * 16;
+                    let k_base = k32 << 10;
+                    for r8 in 0..8usize {
+                        let p0 = dn_base.add((rb + r8) * dn_rb + dn_w_off + kt * 64 + bo);
+                        let p1 = dn_base.add((rb + r8 + 8) * dn_rb + dn_w_off + kt * 64 + bo);
+                        let p2 = dn_base.add((rb + r8 + 16) * dn_rb + dn_w_off + kt * 64 + bo);
+                        let p3 = dn_base.add((rb + r8 + 24) * dn_rb + dn_w_off + kt * 64 + bo);
+                        let k_off = k_base + (r8 << 4);
+                        let v0 = _mm_loadu_si128(p0 as *const __m128i);
+                        let v1 = _mm_loadu_si128(p1 as *const __m128i);
+                        let v2 = _mm_loadu_si128(p2 as *const __m128i);
+                        let v3 = _mm_loadu_si128(p3 as *const __m128i);
                         let t0 = _mm_unpacklo_epi32(v0, v1);
                         let t1 = _mm_unpacklo_epi32(v2, v3);
                         let t2 = _mm_unpackhi_epi32(v0, v1);
@@ -778,95 +780,238 @@ unsafe fn repack_expert_node_range_b12x_nvfp4_avx512(
         let gu_src_base = shard.gate_up_ptr(global_eid);
         let i_col_off = shard.inter_col_offset;
 
-        for r in gu_r0..gu_r1 {
-            let up_row = i_col_off + r;
-            let gate_row = inter + up_row;
-            let src_row = gu_src_base.add(r * gu_rb);
-            let src_sg = src_row;
-            let src_su = src_row.add(s1_row_bytes);
-
-            // CUTLASS 128x4 swizzle for `up_row` and `gate_row` (aligned 4B writes: lock-free across 32-row NUMA splits!)
-            let tile_u = up_row >> 7;
-            let q_u = (up_row >> 5) & 3;
-            let r32_u = up_row & 31;
-            let base_u = (tile_u * cg_cnt1) * 128 + r32_u * 4 + q_u;
-
-            let tile_g = gate_row >> 7;
-            let q_g = (gate_row >> 5) & 3;
-            let r32_g = gate_row & 31;
-            let base_g = (tile_g * cg_cnt1) * 128 + r32_g * 4 + q_g;
-
-            for cg in 0..cg_cnt1 {
-                let wg = std::ptr::read_unaligned(src_sg.add(cg * 4) as *const u32);
-                let wu = std::ptr::read_unaligned(src_su.add(cg * 4) as *const u32);
-                *s1_u32.add(base_g + cg * 128) = wg;
-                *s1_u32.add(base_u + cg * 128) = wu;
-            }
-
-            // Plain row-major FP4 weights: `up_row` in `[0..I)`, `gate_row` in `[I..2*I)`
-            let src_w = src_row.add(2 * s1_row_bytes);
-            let dst_wu = w1_base.add(up_row * w1_row_bytes);
-            let dst_wg = w1_base.add(gate_row * w1_row_bytes);
-            let mut b = 0usize;
-            while b + 4 <= h_b32 {
-                let g0 = _mm_loadu_si128(src_w.add((b + 0) * 32) as *const __m128i);
-                let u0 = _mm_loadu_si128(src_w.add((b + 0) * 32 + 16) as *const __m128i);
-                let g1 = _mm_loadu_si128(src_w.add((b + 1) * 32) as *const __m128i);
-                let u1 = _mm_loadu_si128(src_w.add((b + 1) * 32 + 16) as *const __m128i);
-                let g2 = _mm_loadu_si128(src_w.add((b + 2) * 32) as *const __m128i);
-                let u2 = _mm_loadu_si128(src_w.add((b + 2) * 32 + 16) as *const __m128i);
-                let g3 = _mm_loadu_si128(src_w.add((b + 3) * 32) as *const __m128i);
-                let u3 = _mm_loadu_si128(src_w.add((b + 3) * 32 + 16) as *const __m128i);
-
-                let g512 = _mm512_inserti32x4::<3>(
-                    _mm512_inserti32x4::<2>(
-                        _mm512_inserti32x4::<1>(_mm512_castsi128_si512(g0), g1),
-                        g2,
-                    ),
-                    g3,
-                );
-                let u512 = _mm512_inserti32x4::<3>(
-                    _mm512_inserti32x4::<2>(
-                        _mm512_inserti32x4::<1>(_mm512_castsi128_si512(u0), u1),
-                        u2,
-                    ),
-                    u3,
-                );
-                let dg = dst_wg.add(b * 16);
-                let du = dst_wu.add(b * 16);
-                if ((dg as usize) & 63) == 0 {
-                    _mm512_stream_si512(dg as *mut __m512i, g512);
-                } else {
-                    _mm512_storeu_si512(dg as *mut __m512i, g512);
+        // Zero-RFO AVX-512 128-row-tile CUTLASS 128x4 swizzle emitter:
+        // Writes contiguous 64-byte `_mm512_stream_si512` cache lines (eliminating 32x cross-NUMA RFO traffic!).
+        #[inline(always)]
+        unsafe fn stream_swizzle_128_tile(
+            src_tile_base: *const u8,
+            row_stride: usize,
+            cg_cnt: usize,
+            dst_tile_u32: *mut u32,
+        ) {
+            unsafe {
+                let mut cg = 0usize;
+                while cg + 4 <= cg_cnt {
+                    let off = cg * 4;
+                    let d0 = dst_tile_u32.add((cg + 0) * 128);
+                    let d1 = dst_tile_u32.add((cg + 1) * 128);
+                    let d2 = dst_tile_u32.add((cg + 2) * 128);
+                    let d3 = dst_tile_u32.add((cg + 3) * 128);
+                    let mut r32 = 0usize;
+                    while r32 < 32 {
+                        let mut c0 = [std::mem::zeroed::<__m128i>(); 4];
+                        let mut c1 = [std::mem::zeroed::<__m128i>(); 4];
+                        let mut c2 = [std::mem::zeroed::<__m128i>(); 4];
+                        let mut c3 = [std::mem::zeroed::<__m128i>(); 4];
+                        for k in 0..4 {
+                            let rr = r32 + k;
+                            let v0 = _mm_loadu_si128(src_tile_base.add(rr * row_stride + off) as *const __m128i);
+                            let v1 = _mm_loadu_si128(src_tile_base.add((rr + 32) * row_stride + off) as *const __m128i);
+                            let v2 = _mm_loadu_si128(src_tile_base.add((rr + 64) * row_stride + off) as *const __m128i);
+                            let v3 = _mm_loadu_si128(src_tile_base.add((rr + 96) * row_stride + off) as *const __m128i);
+                            let t0 = _mm_unpacklo_epi32(v0, v1);
+                            let t1 = _mm_unpacklo_epi32(v2, v3);
+                            let t2 = _mm_unpackhi_epi32(v0, v1);
+                            let t3 = _mm_unpackhi_epi32(v2, v3);
+                            c0[k] = _mm_unpacklo_epi64(t0, t1);
+                            c1[k] = _mm_unpackhi_epi64(t0, t1);
+                            c2[k] = _mm_unpacklo_epi64(t2, t3);
+                            c3[k] = _mm_unpackhi_epi64(t2, t3);
+                        }
+                        let pack512 = |arr: [__m128i; 4]| -> __m512i {
+                            _mm512_inserti32x4::<3>(
+                                _mm512_inserti32x4::<2>(
+                                    _mm512_inserti32x4::<1>(_mm512_castsi128_si512(arr[0]), arr[1]),
+                                    arr[2],
+                                ),
+                                arr[3],
+                            )
+                        };
+                        let z0 = pack512(c0);
+                        let z1 = pack512(c1);
+                        let z2 = pack512(c2);
+                        let z3 = pack512(c3);
+                        let p0 = d0.add(r32 * 4);
+                        let p1 = d1.add(r32 * 4);
+                        let p2 = d2.add(r32 * 4);
+                        let p3 = d3.add(r32 * 4);
+                        if ((p0 as usize) & 63) == 0 {
+                            _mm512_stream_si512(p0 as *mut __m512i, z0);
+                            _mm512_stream_si512(p1 as *mut __m512i, z1);
+                            _mm512_stream_si512(p2 as *mut __m512i, z2);
+                            _mm512_stream_si512(p3 as *mut __m512i, z3);
+                        } else {
+                            _mm512_storeu_si512(p0 as *mut __m512i, z0);
+                            _mm512_storeu_si512(p1 as *mut __m512i, z1);
+                            _mm512_storeu_si512(p2 as *mut __m512i, z2);
+                            _mm512_storeu_si512(p3 as *mut __m512i, z3);
+                        }
+                        r32 += 4;
+                    }
+                    cg += 4;
                 }
-                if ((du as usize) & 63) == 0 {
-                    _mm512_stream_si512(du as *mut __m512i, u512);
-                } else {
-                    _mm512_storeu_si512(du as *mut __m512i, u512);
+                while cg < cg_cnt {
+                    let off = cg * 4;
+                    let d = dst_tile_u32.add(cg * 128);
+                    let mut r32 = 0usize;
+                    while r32 < 32 {
+                        let mut buf = [0u32; 16];
+                        for k in 0..4 {
+                            let rr = r32 + k;
+                            buf[k * 4 + 0] = std::ptr::read_unaligned(src_tile_base.add(rr * row_stride + off) as *const u32);
+                            buf[k * 4 + 1] = std::ptr::read_unaligned(src_tile_base.add((rr + 32) * row_stride + off) as *const u32);
+                            buf[k * 4 + 2] = std::ptr::read_unaligned(src_tile_base.add((rr + 64) * row_stride + off) as *const u32);
+                            buf[k * 4 + 3] = std::ptr::read_unaligned(src_tile_base.add((rr + 96) * row_stride + off) as *const u32);
+                        }
+                        let z = _mm512_loadu_si512(buf.as_ptr() as *const __m512i);
+                        let p = d.add(r32 * 4);
+                        if ((p as usize) & 63) == 0 {
+                            _mm512_stream_si512(p as *mut __m512i, z);
+                        } else {
+                            _mm512_storeu_si512(p as *mut __m512i, z);
+                        }
+                        r32 += 4;
+                    }
+                    cg += 1;
                 }
-                b += 4;
             }
-            while b < h_b32 {
-                std::ptr::copy_nonoverlapping(src_w.add(b * 32), dst_wg.add(b * 16), 16);
-                std::ptr::copy_nonoverlapping(src_w.add(b * 32 + 16), dst_wu.add(b * 16), 16);
-                b += 1;
+        }
+
+        let idx_g512 = _mm512_set_epi64(13, 12, 9, 8, 5, 4, 1, 0);
+        let idx_u512 = _mm512_set_epi64(15, 14, 11, 10, 7, 6, 3, 2);
+
+        let gu_fast_tiles = ((i_col_off + gu_r0) & 127) == 0 && ((gu_r1 - gu_r0) & 127) == 0 && (inter & 127) == 0;
+        if gu_fast_tiles {
+            let mut r_tile = gu_r0;
+            while r_tile < gu_r1 {
+                let up_row0 = i_col_off + r_tile;
+                let gate_row0 = inter + up_row0;
+                let src_tile = gu_src_base.add(r_tile * gu_rb);
+                let tile_u = up_row0 >> 7;
+                let tile_g = gate_row0 >> 7;
+                stream_swizzle_128_tile(src_tile, gu_rb, cg_cnt1, s1_u32.add((tile_g * cg_cnt1) * 128));
+                stream_swizzle_128_tile(src_tile.add(s1_row_bytes), gu_rb, cg_cnt1, s1_u32.add((tile_u * cg_cnt1) * 128));
+                for dr in 0..128 {
+                    let up_row = up_row0 + dr;
+                    let gate_row = gate_row0 + dr;
+                    let src_w = src_tile.add(dr * gu_rb + 2 * s1_row_bytes);
+                    let dst_wu = w1_base.add(up_row * w1_row_bytes);
+                    let dst_wg = w1_base.add(gate_row * w1_row_bytes);
+                    let mut b = 0usize;
+                    while b + 4 <= h_b32 {
+                        let lo = _mm512_loadu_si512(src_w.add(b * 32) as *const __m512i);
+                        let hi = _mm512_loadu_si512(src_w.add(b * 32 + 64) as *const __m512i);
+                        let g512 = _mm512_permutex2var_epi64(lo, idx_g512, hi);
+                        let u512 = _mm512_permutex2var_epi64(lo, idx_u512, hi);
+                        let dg = dst_wg.add(b * 16);
+                        let du = dst_wu.add(b * 16);
+                        if ((dg as usize) & 63) == 0 {
+                            _mm512_stream_si512(dg as *mut __m512i, g512);
+                        } else {
+                            _mm512_storeu_si512(dg as *mut __m512i, g512);
+                        }
+                        if ((du as usize) & 63) == 0 {
+                            _mm512_stream_si512(du as *mut __m512i, u512);
+                        } else {
+                            _mm512_storeu_si512(du as *mut __m512i, u512);
+                        }
+                        b += 4;
+                    }
+                    while b < h_b32 {
+                        std::ptr::copy_nonoverlapping(src_w.add(b * 32), dst_wg.add(b * 16), 16);
+                        std::ptr::copy_nonoverlapping(src_w.add(b * 32 + 16), dst_wu.add(b * 16), 16);
+                        b += 1;
+                    }
+                }
+                r_tile += 128;
+            }
+        } else {
+            for r in gu_r0..gu_r1 {
+                let up_row = i_col_off + r;
+                let gate_row = inter + up_row;
+                let src_row = gu_src_base.add(r * gu_rb);
+                let src_sg = src_row;
+                let src_su = src_row.add(s1_row_bytes);
+
+                let tile_u = up_row >> 7;
+                let q_u = (up_row >> 5) & 3;
+                let r32_u = up_row & 31;
+                let base_u = (tile_u * cg_cnt1) * 128 + r32_u * 4 + q_u;
+
+                let tile_g = gate_row >> 7;
+                let q_g = (gate_row >> 5) & 3;
+                let r32_g = gate_row & 31;
+                let base_g = (tile_g * cg_cnt1) * 128 + r32_g * 4 + q_g;
+
+                for cg in 0..cg_cnt1 {
+                    let wg = std::ptr::read_unaligned(src_sg.add(cg * 4) as *const u32);
+                    let wu = std::ptr::read_unaligned(src_su.add(cg * 4) as *const u32);
+                    *s1_u32.add(base_g + cg * 128) = wg;
+                    *s1_u32.add(base_u + cg * 128) = wu;
+                }
+
+                let src_w = src_row.add(2 * s1_row_bytes);
+                let dst_wu = w1_base.add(up_row * w1_row_bytes);
+                let dst_wg = w1_base.add(gate_row * w1_row_bytes);
+                let mut b = 0usize;
+                while b + 4 <= h_b32 {
+                    let lo = _mm512_loadu_si512(src_w.add(b * 32) as *const __m512i);
+                    let hi = _mm512_loadu_si512(src_w.add(b * 32 + 64) as *const __m512i);
+                    let g512 = _mm512_permutex2var_epi64(lo, idx_g512, hi);
+                    let u512 = _mm512_permutex2var_epi64(lo, idx_u512, hi);
+                    let dg = dst_wg.add(b * 16);
+                    let du = dst_wu.add(b * 16);
+                    if ((dg as usize) & 63) == 0 {
+                        _mm512_stream_si512(dg as *mut __m512i, g512);
+                    } else {
+                        _mm512_storeu_si512(dg as *mut __m512i, g512);
+                    }
+                    if ((du as usize) & 63) == 0 {
+                        _mm512_stream_si512(du as *mut __m512i, u512);
+                    } else {
+                        _mm512_storeu_si512(du as *mut __m512i, u512);
+                    }
+                    b += 4;
+                }
+                while b < h_b32 {
+                    std::ptr::copy_nonoverlapping(src_w.add(b * 32), dst_wg.add(b * 16), 16);
+                    std::ptr::copy_nonoverlapping(src_w.add(b * 32 + 16), dst_wu.add(b * 16), 16);
+                    b += 1;
+                }
             }
         }
 
         let dn_src_base = shard.down_ptr(global_eid);
         let h_col_off = shard.hidden_col_offset;
-        for r in dn_r0..dn_r1 {
-            let gr = h_col_off + r;
-            let src_row = dn_src_base.add(r * dn_rb);
-            let tile_d = gr >> 7;
-            let q_d = (gr >> 5) & 3;
-            let r32_d = gr & 31;
-            let base_d = (tile_d * cg_cnt2) * 128 + r32_d * 4 + q_d;
-            for cg in 0..cg_cnt2 {
-                let wd = std::ptr::read_unaligned(src_row.add(cg * 4) as *const u32);
-                *s2_u32.add(base_d + cg * 128) = wd;
+        let dn_fast_tiles = ((h_col_off + dn_r0) & 127) == 0 && ((dn_r1 - dn_r0) & 127) == 0;
+        if dn_fast_tiles {
+            let mut r_tile = dn_r0;
+            while r_tile < dn_r1 {
+                let gr0 = h_col_off + r_tile;
+                let src_tile = dn_src_base.add(r_tile * dn_rb);
+                let tile_d = gr0 >> 7;
+                stream_swizzle_128_tile(src_tile, dn_rb, cg_cnt2, s2_u32.add((tile_d * cg_cnt2) * 128));
+                for dr in 0..128 {
+                    let gr = gr0 + dr;
+                    let src_row = src_tile.add(dr * dn_rb);
+                    stream_copy_bytes(w2_base.add(gr * w2_row_bytes), src_row.add(s2_row_bytes), w2_row_bytes);
+                }
+                r_tile += 128;
             }
-            stream_copy_bytes(w2_base.add(gr * w2_row_bytes), src_row.add(s2_row_bytes), w2_row_bytes);
+        } else {
+            for r in dn_r0..dn_r1 {
+                let gr = h_col_off + r;
+                let src_row = dn_src_base.add(r * dn_rb);
+                let tile_d = gr >> 7;
+                let q_d = (gr >> 5) & 3;
+                let r32_d = gr & 31;
+                let base_d = (tile_d * cg_cnt2) * 128 + r32_d * 4 + q_d;
+                for cg in 0..cg_cnt2 {
+                    let wd = std::ptr::read_unaligned(src_row.add(cg * 4) as *const u32);
+                    *s2_u32.add(base_d + cg * 128) = wd;
+                }
+                stream_copy_bytes(w2_base.add(gr * w2_row_bytes), src_row.add(s2_row_bytes), w2_row_bytes);
+            }
         }
         _mm_sfence();
     }

@@ -1644,7 +1644,27 @@ index df679bb..11ceac5 100644
          }) || catalog.windows(2).any(|p| p[0] == p[1])
          {
              return Err(
-@@ -2632,6 +2634,7 @@ impl RequestScheduler {
+@@ -1758,7 +1760,18 @@ impl RequestScheduler {
+         }
+         let can_chain = match plan.kind {
+             GraphKind::TerminalPrefill | GraphKind::Prefill => {
+-                !self.has_active_age_priced_stream()
++                static ALLOW_PREFILL_CHAIN: std::sync::OnceLock<Option<bool>> =
++                    std::sync::OnceLock::new();
++                let allow_prefill_chain = ALLOW_PREFILL_CHAIN
++                    .get_or_init(|| {
++                        std::env::var("DS41_ALLOW_PREFILL_CHAIN").ok().map(|v| {
++                            let t = v.trim();
++                            !(t == "0" || t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("off"))
++                        })
++                    })
++                    .unwrap_or(self.limits.max_active <= 1);
++                allow_prefill_chain
++                    && !self.has_active_age_priced_stream()
+                     && self.submissions.values().all(|sub| {
+                         sub.as_text()
+                             .is_some_and(|step| step.kind == GraphKind::Prefill && !sub.blocks_following)
+@@ -2632,6 +2645,7 @@ impl RequestScheduler {
                  .is_some_and(|diff| diff.rgb_buf_owner.is_some())
              || !self.cache.pending_retirement().is_empty()
              || !self.retired.is_empty()
@@ -1652,7 +1672,7 @@ index df679bb..11ceac5 100644
              || !self.tickets.is_empty()
              || self.cache.has_pins()
      }
-@@ -3267,6 +3270,16 @@ impl RequestScheduler {
+@@ -3267,6 +3281,16 @@ impl RequestScheduler {
                  self.cache.touch(id, demand_epoch)?;
              }
          }
@@ -1669,7 +1689,7 @@ index df679bb..11ceac5 100644
          let message_boundaries = spec.message_boundaries;
          self.slots[slot].generation = generation;
          self.slots[slot].request = Some(LiveRequest {
-@@ -3857,7 +3870,8 @@ impl RequestScheduler {
+@@ -3857,7 +3881,8 @@ impl RequestScheduler {
                      && self.slots.iter().filter(|slot| slot.request.is_some()).count() == 1
                      && self.tickets.is_empty()
                      && self.submissions.is_empty()
@@ -1679,7 +1699,7 @@ index df679bb..11ceac5 100644
                  if quiescent {
                      return Err(crate::Error::admission(
                          crate::AdmissionError::Context,
-@@ -4724,6 +4738,25 @@ impl RequestScheduler {
+@@ -4724,6 +4749,25 @@ impl RequestScheduler {
                  );
              }
          }
@@ -1705,7 +1725,7 @@ index df679bb..11ceac5 100644
          let allow_queued_spec_probe = step.step.kind == GraphKind::Speculative;
          self.refresh
              .validate_completion_for(step.origin, timing, allow_queued_spec_probe)?;
-@@ -4751,6 +4784,7 @@ impl RequestScheduler {
+@@ -4751,6 +4795,7 @@ impl RequestScheduler {
          let mut generated = Vec::new();
          let mut boundaries = Vec::new();
          let mut captures = Vec::new();
@@ -1713,7 +1733,7 @@ index df679bb..11ceac5 100644
          let mut window_snapshots = Vec::new();
          for (row, lane) in step.lanes.iter().enumerate() {
              let kind = step.lane_kind(row);
-@@ -4939,6 +4973,15 @@ impl RequestScheduler {
+@@ -4939,6 +4984,15 @@ impl RequestScheduler {
                  if !finished && request.consumed_tokens < request.prompt_tokens as u64 {
                      request.phase = request.prompt_phase();
                  }
@@ -1729,7 +1749,7 @@ index df679bb..11ceac5 100644
                  if !request.deferred_prefill
                      && let Some(capture) = request.checkpoint_capture
                      && capture.fence == fence
-@@ -4971,6 +5014,7 @@ impl RequestScheduler {
+@@ -4971,6 +5025,7 @@ impl RequestScheduler {
                  request.scheduled_consumed = request.consumed_tokens.saturating_add(pending);
              }
          }
@@ -1737,7 +1757,7 @@ index df679bb..11ceac5 100644
          self.advance_retirement(fence)?;
          for snapshot in window_snapshots {
              self.release_snapshot(snapshot);
-@@ -5192,6 +5236,15 @@ impl RequestScheduler {
+@@ -5192,6 +5247,15 @@ impl RequestScheduler {
              }
          }
          self.retired = waiting;
@@ -2574,18 +2594,31 @@ index 40e7501..7bbe143 100644
              }
          };
          if token_ids.is_empty() {
-@@ -479,6 +502,10 @@ fn prepare_inference_inner(
+@@ -479,6 +502,22 @@ fn prepare_inference_inner(
          message_boundaries.sort_unstable();
          message_boundaries.dedup();
      }
-+    // DS41-ASM M3: Avoid splitting prefill into a wasted 2nd 40-layer prefill128 pass
++    // DS41-ASM M3/M6: Avoid splitting prefill into a wasted 2nd 40-layer prefill128 pass
 +    // just for the 2-token assistant header (<|Assistant|><think>).
-+    let ds41_tail_guard = tokens.len().saturating_sub(8);
-+    message_boundaries.retain(|&b| b < ds41_tail_guard);
++    // Default enabled (1) for c=1 single-stream; set DS41_TAIL_GUARD=0 for c>1 prefix sharing.
++    static DS41_TAIL_GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    let tail_guard_enabled = *DS41_TAIL_GUARD.get_or_init(|| {
++        std::env::var("DS41_TAIL_GUARD")
++            .ok()
++            .map(|v| {
++                let t = v.trim();
++                !(t == "0" || t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("off"))
++            })
++            .unwrap_or(true)
++    });
++    if tail_guard_enabled {
++        let ds41_tail_guard = tokens.len().saturating_sub(8);
++        message_boundaries.retain(|&b| b < ds41_tail_guard);
++    }
      let (mut sampling, clamped) =
          sampling_parameters_clamped(object, &config.sampling_defaults, &config.sampling_ranges)?;
      sampling.seed = sampling.seed.wrapping_add(index as u64);
-@@ -890,7 +917,7 @@ fn sampling_parameters_clamped(
+@@ -890,7 +929,7 @@ fn sampling_parameters_clamped(
          .top_k
          .unwrap_or_else(|| SamplingRange::fixed(defaults.top_k));
      let mut clamps = SamplingClamps::default();
@@ -2594,7 +2627,7 @@ index 40e7501..7bbe143 100644
          seed: integer(object, "seed", defaults.seed)?,
          temperature: sampling_number(
              object,
-@@ -953,6 +980,10 @@ fn sampling_parameters_clamped(
+@@ -953,6 +992,10 @@ fn sampling_parameters_clamped(
              .transpose()?
              .unwrap_or(defaults.top_k),
      };

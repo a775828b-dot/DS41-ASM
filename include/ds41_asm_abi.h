@@ -446,7 +446,7 @@ void ds41_stage12_dma_destroy(ds41_stage12_dma_t* dma);
 // ============================================================================
 #define DS41_ZEN4_NUM_NODES       8
 #define DS41_ZEN4_DEFAULT_LANES   14  /* 112 compute threads; leaves 16 I/O CPUs for OS Scheme B */
-#define DS41_ZEN4_MAX_LANES       16
+#define DS41_ZEN4_MAX_LANES       48
 #define DS41_ZEN4_MAX_GROUP_M     64
 #define DS41_ZEN4_MAX_GROUPS      256
 
@@ -593,6 +593,62 @@ void ds41_zen4_worker_moe_s2b(
     uint32_t gu_q1,
     uint32_t dn_r0,
     uint32_t dn_r1
+);
+
+/* M6: C++ AVX-512 BulkMoeForward pre-unpacked L1D fused microkernels (0-ULP bit-exact) */
+typedef struct ds41_zen4_bulk_expert_s {
+    uint16_t expert_id;
+    uint16_t _pad;
+    uint32_t tok_off;
+    uint32_t m;
+} ds41_zen4_bulk_expert_t;
+
+void ds41_zen4_bulk_gu_rows(
+    const uint8_t*  gu_base,
+    const uint8_t*  esc_static,
+    uint64_t        esc_static_len,
+    const uint8_t*  esc_dyn,
+    uint64_t        esc_dyn_len,
+    const uint16_t* x_bf16,
+    const uint16_t* toks_u16,
+    uint16_t*       mid_bf16_base,
+    uint32_t        mid_stride,
+    uint32_t        m_tot,
+    uint32_t        hidden,
+    uint32_t        r0,
+    uint32_t        r1,
+    uint32_t        act_kind,
+    float           act_limit,
+    float           act_up_cap,
+    uint32_t        scale_2b
+);
+
+void ds41_zen4_bulk_dn_strip(
+    const uint8_t* const* dn_ptrs,
+    const ds41_zen4_bulk_expert_t* exps,
+    uint32_t        n_exp,
+    uint32_t        start_exp,
+    const uint8_t*  esc_static,
+    uint64_t        esc_static_len,
+    const uint8_t*  esc_dyn,
+    uint64_t        esc_dyn_len,
+    const uint16_t* mid_base,
+    uint32_t        mid_stride,
+    const uint16_t* compact_idx,
+    const float*    weights,
+    float*          acc_buf,
+    uint32_t        n_touched,
+    uint32_t        inter,
+    uint32_t        r0,
+    uint32_t        r1,
+    uint32_t        scale_2b,
+    const uint16_t* unique_toks,
+    const uint16_t* tok_to_compact,
+    uint16_t*       out_bf16,
+    uint32_t        n_tok,
+    uint32_t        hidden,
+    uint32_t        out_col,
+    uint32_t        no_hot_read
 );
 
 // ============================================================================

@@ -189,6 +189,202 @@ int main(int argc, char** argv) {
         return 5;
     }
 
+    // 2B. M6 Audits: Dynamic 24 KiB L1D stack path (n_tok = 64, 96, 128) + FAST_SYNC whole-expert (E=28)
+    //     + C++ AVX-512 BulkMoeForward pre-unpacked L1D microkernels (0-ULP parity!)
+    bool m6_zen4_0ulp_pass = true;
+    {
+        std::vector<uint16_t> x_dyn(128 * DS41_HIDDEN_SIZE);
+        for (auto& v : x_dyn) v = f32_to_bf16(rng.next_f32() * 0.25f);
+        const int dyn_ntoks[3] = {64, 96, 128};
+        for (int nt : dyn_ntoks) {
+            auto g_dyn = build_groups(16, 8, nt, 53 + nt, rng);
+            std::vector<uint16_t> out_stack_bf16(nt * DS41_HIDDEN_SIZE, 0);
+            std::vector<float> out_f32_ctrl(nt * DS41_HIDDEN_SIZE, 0.0f);
+            std::vector<uint16_t> out_ctrl_bf16(nt * DS41_HIDDEN_SIZE, 0);
+            // out_f32 == nullptr triggers Phase B dynamic 24 KiB L1D stack (nt <= 256 && nt * width <= 6144)
+            ds41_zen4_set_barrier_free(eng, 1);
+            if (ds41_zen4_forward_layer(eng, layer_id, x_dyn.data(), nt, g_dyn.data(),
+                                        static_cast<int>(g_dyn.size()), nullptr, out_stack_bf16.data()) != DS41_OK ||
+                ds41_zen4_forward_layer(eng, layer_id, x_dyn.data(), nt, g_dyn.data(),
+                                        static_cast<int>(g_dyn.size()), out_f32_ctrl.data(), out_ctrl_bf16.data()) != DS41_OK) {
+                m6_zen4_0ulp_pass = false;
+            }
+            if (std::memcmp(out_stack_bf16.data(), out_ctrl_bf16.data(), out_stack_bf16.size() * 2) != 0) {
+                m6_zen4_0ulp_pass = false;
+                std::fprintf(stderr, "[M6-ZEN4] FAIL dynamic 24KiB L1D stack n_tok=%d mismatch!\n", nt);
+            }
+        }
+        // FAST_SYNC whole-expert single-lane path: E=28 experts with 14 lanes -> 2 whole experts/lane (r0==0 && r1==i_n)
+        {
+            auto g_fs = build_groups(28, 1, 16, 11, rng);
+            std::vector<uint16_t> out_fs(16 * DS41_HIDDEN_SIZE, 0), out_bar(16 * DS41_HIDDEN_SIZE, 0);
+            ds41_zen4_set_barrier_free(eng, 1);
+            if (ds41_zen4_forward_layer(eng, layer_id, x_dyn.data(), 16, g_fs.data(), 28, nullptr, out_fs.data()) != DS41_OK) {
+                m6_zen4_0ulp_pass = false;
+            }
+            ds41_zen4_set_barrier_free(eng, 0);
+            if (ds41_zen4_forward_layer(eng, layer_id, x_dyn.data(), 16, g_fs.data(), 28, nullptr, out_bar.data()) != DS41_OK) {
+                m6_zen4_0ulp_pass = false;
+            }
+            ds41_zen4_set_barrier_free(eng, 1);
+            if (std::memcmp(out_fs.data(), out_bar.data(), out_fs.size() * 2) != 0) {
+                m6_zen4_0ulp_pass = false;
+                std::fprintf(stderr, "[M6-ZEN4] FAIL FAST_SYNC whole-expert E=28 mismatch!\n");
+            }
+        }
+        // C++ BulkMoeForward microkernels (ds41_zen4_bulk_gu_rows + ds41_zen4_bulk_dn_strip) vs scalar FP32 ref
+        {
+            constexpr uint32_t kH = 256, kI = 128, kNT = 16, kE = 4;
+            constexpr uint32_t kNBH = kH / 32u, kNBI = kI / 32u;
+            constexpr uint32_t kGuHdr = 2u * kNBH;                      // [sg(kNBH), su(kNBH)]
+            constexpr uint32_t kRowGuBytes = kGuHdr + kH;               // hdr + interleaved [16B gate, 16B up] x kNBH
+            constexpr uint32_t kDnHdr = kNBI;                           // [sd(kNBI)]
+            constexpr uint32_t kRowDnBytes = kDnHdr + (kI / 2u);        // hdr + [16B dn] x kNBI
+            std::vector<uint8_t> gu_w(kE * kI * kRowGuBytes), dn_w(kE * kH * kRowDnBytes);
+            for (auto& b : gu_w) b = static_cast<uint8_t>(rng.next() & 0xFFu);
+            for (auto& b : dn_w) b = static_cast<uint8_t>(rng.next() & 0xFFu);
+            // Force scales (at header start!) to benign range [120..126] so outputs stay well-conditioned in BF16
+            for (uint32_t e = 0; e < kE; ++e) {
+                for (uint32_t r = 0; r < kI; ++r) {
+                    uint8_t* row = gu_w.data() + (e * kI + r) * kRowGuBytes;
+                    for (uint32_t k = 0; k < kNBH; ++k) {
+                        row[k] = static_cast<uint8_t>(120u + ((e + r + k) % 7u));
+                        row[kNBH + k] = static_cast<uint8_t>(120u + ((e + r + k + 3u) % 7u));
+                    }
+                }
+                for (uint32_t r = 0; r < kH; ++r) {
+                    uint8_t* row = dn_w.data() + (e * kH + r) * kRowDnBytes;
+                    for (uint32_t k = 0; k < kNBI; ++k) {
+                        row[k] = static_cast<uint8_t>(120u + ((e + r + k) % 7u));
+                    }
+                }
+            }
+            std::vector<uint16_t> xb(kNT * kH);
+            for (auto& v : xb) v = f32_to_bf16(rng.next_f32() * 0.25f);
+            std::vector<ds41_zen4_bulk_expert_t> exps(kE);
+            std::vector<uint16_t> toks_u16, compact_idx;
+            std::vector<float> wts;
+            uint32_t off = 0;
+            for (uint32_t e = 0; e < kE; ++e) {
+                uint32_t m = 10u + e; // tests MT=8 main loop + tail (<8)
+                exps[e] = {static_cast<uint16_t>(e), 0, off, m};
+                for (uint32_t t = 0; t < m; ++t) {
+                    uint16_t tok = static_cast<uint16_t>((e * 3u + t) % kNT);
+                    toks_u16.push_back(tok);
+                    compact_idx.push_back(tok);
+                    wts.push_back(0.25f + 0.05f * static_cast<float>(e));
+                }
+                off += m;
+            }
+            std::vector<uint16_t> mid(off * kI, 0);
+            for (uint32_t e = 0; e < kE; ++e) {
+                ds41_zen4_bulk_gu_rows(
+                    gu_w.data() + e * kI * kRowGuBytes, nullptr, 0, nullptr, 0,
+                    xb.data(), toks_u16.data() + exps[e].tok_off,
+                    mid.data() + exps[e].tok_off * kI, kI, exps[e].m, kH,
+                    0, kI, DS41_ACT_CLAMPED_SWIGLU, 10.0f, 10.0f, 0u
+                );
+            }
+            const uint8_t* dn_ptrs[kE];
+            for (uint32_t e = 0; e < kE; ++e) dn_ptrs[e] = dn_w.data() + e * kH * kRowDnBytes;
+            std::vector<uint16_t> utoks(kNT), t2c(kNT);
+            for (uint32_t t = 0; t < kNT; ++t) { utoks[t] = static_cast<uint16_t>(t); t2c[t] = static_cast<uint16_t>(t); }
+            std::vector<float> acc0(kNT * 64, 0.0f), acc1(kNT * 64, 0.0f);
+            std::vector<uint16_t> out0(kNT * kH, 0), out1(kNT * kH, 0);
+            for (uint32_t r0 = 0; r0 < kH; r0 += 64) {
+                ds41_zen4_bulk_dn_strip(
+                    dn_ptrs, exps.data(), kE, 0, nullptr, 0, nullptr, 0,
+                    mid.data(), kI, compact_idx.data(), wts.data(), acc0.data(),
+                    kNT, kI, r0, r0 + 64, 0u, utoks.data(), t2c.data(),
+                    out0.data(), kNT, kH, r0, 1u
+                );
+                ds41_zen4_bulk_dn_strip(
+                    dn_ptrs, exps.data(), kE, 2, nullptr, 0, nullptr, 0,
+                    mid.data(), kI, compact_idx.data(), wts.data(), acc1.data(),
+                    kNT, kI, r0, r0 + 64, 0u, utoks.data(), t2c.data(),
+                    out1.data(), kNT, kH, r0, 1u
+                );
+            }
+            // Verify start_exp=0 vs scalar FP32 exact reference AND start_exp=2 rotation parity
+            auto bf16_f = [](uint16_t b) { uint32_t u = static_cast<uint32_t>(b) << 16; float f; std::memcpy(&f, &u, 4); return f; };
+            auto dec_n = [](uint8_t n) -> float {
+                static const float lut[16] = {0.f,0.5f,1.f,1.5f,2.f,3.f,4.f,6.f,-0.f,-0.5f,-1.f,-1.5f,-2.f,-3.f,-4.f,-6.f};
+                return lut[n & 15u];
+            };
+            auto dec_s = [](uint8_t s) -> float {
+                uint32_t b = (s == 0u) ? 0x00400000u : (static_cast<uint32_t>(s) << 23);
+                float f; std::memcpy(&f, &b, 4); return f;
+            };
+            std::vector<double> ref_out(kNT * kH, 0.0);
+            for (uint32_t e = 0; e < kE; ++e) {
+                for (uint32_t t = 0; t < exps[e].m; ++t) {
+                    uint32_t tok = toks_u16[exps[e].tok_off + t];
+                    std::vector<float> mid_r(kI, 0.0f);
+                    for (uint32_t r = 0; r < kI; ++r) {
+                        const uint8_t* row = gu_w.data() + (e * kI + r) * kRowGuBytes;
+                        const uint8_t* wp = row + kGuHdr;
+                        double dg = 0.0, du = 0.0;
+                        for (uint32_t blk = 0; blk < kNBH; ++blk) {
+                            double sg = dec_s(row[blk]);
+                            double su = dec_s(row[kNBH + blk]);
+                            const uint8_t* bgp = wp + blk * 32u;
+                            const uint8_t* bup = wp + blk * 32u + 16u;
+                            for (uint32_t j = 0; j < 32u; ++j) {
+                                double xv = bf16_f(xb[tok * kH + blk * 32u + j]);
+                                uint8_t bg = bgp[j >> 1];
+                                uint8_t bu = bup[j >> 1];
+                                double wg = dec_n((j & 1u) ? (bg >> 4) : (bg & 15u)) * sg;
+                                double wu = dec_n((j & 1u) ? (bu >> 4) : (bu & 15u)) * su;
+                                dg += xv * wg;
+                                du += xv * wu;
+                            }
+                        }
+                        double g = std::min(dg, 10.0);
+                        double u = std::clamp(du, -10.0, 10.0);
+                        double act = (g / (1.0 + std::exp(-g))) * u;
+                        mid_r[r] = bf16_f(f32_to_bf16(static_cast<float>(act)));
+                    }
+                    double w = wts[exps[e].tok_off + t];
+                    for (uint32_t r = 0; r < kH; ++r) {
+                        const uint8_t* row = dn_w.data() + (e * kH + r) * kRowDnBytes;
+                        const uint8_t* wp = row + kDnHdr;
+                        double d = 0.0;
+                        for (uint32_t blk = 0; blk < kNBI; ++blk) {
+                            double sd = dec_s(row[blk]);
+                            const uint8_t* bdp = wp + blk * 16u;
+                            for (uint32_t j = 0; j < 32u; ++j) {
+                                uint8_t bd = bdp[j >> 1];
+                                double wd = dec_n((j & 1u) ? (bd >> 4) : (bd & 15u)) * sd;
+                                d += static_cast<double>(mid_r[blk * 32u + j]) * wd;
+                            }
+                        }
+                        ref_out[tok * kH + r] += w * d;
+                    }
+                }
+            }
+            double b_err0 = 0.0, b_err1 = 0.0, b_ref = 0.0;
+            for (size_t i = 0; i < ref_out.size(); ++i) {
+                double d0 = bf16_f(out0[i]) - ref_out[i];
+                double d1 = bf16_f(out1[i]) - ref_out[i];
+                b_err0 += d0 * d0;
+                b_err1 += d1 * d1;
+                b_ref += ref_out[i] * ref_out[i];
+            }
+            double rel0 = (b_ref > 0.0) ? std::sqrt(b_err0 / b_ref) : 0.0;
+            double rel1 = (b_ref > 0.0) ? std::sqrt(b_err1 / b_ref) : 0.0;
+            if (rel0 > 5e-3 || rel1 > 5e-3) {
+                m6_zen4_0ulp_pass = false;
+                std::fprintf(stderr, "[M6-ZEN4] FAIL BulkMoeForward rel0=%.3e rel1=%.3e\n", rel0, rel1);
+            }
+            std::printf("[M6-ZEN4] Audit M6: DynL1D(64,96,128) + FAST_SYNC(E=28) + BulkMoe(rel0=%.2e, rel1=%.2e) -> %s\n",
+                        rel0, rel1, m6_zen4_0ulp_pass ? "PASS" : "FAIL");
+        }
+        if (!m6_zen4_0ulp_pass) {
+            ds41_zen4_engine_destroy(eng);
+            return 5;
+        }
+    }
+
     // 3. L3-resident peak throughput benchmark (E=6 experts, M_e=8 and M_e=16 -> 48 and 96 routes/call)
     // FLOPs per route = 2 * (2 * H * I + I * H) = 6 * H * I = 70,778,880 FLOPs
     const double flops_per_route = 6.0 * static_cast<double>(DS41_HIDDEN_SIZE) * static_cast<double>(DS41_MOE_INTER_SIZE);

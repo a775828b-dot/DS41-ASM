@@ -780,15 +780,282 @@ int main(int argc, char** argv) {
                 h_next_dr[0], h_next_dr[1], h_next_dr[2], h_next_dr[3], h_next_dr[4], h_next_dr[5],
                 gate_op2_real_draft_emit ? "PASS" : "FAIL");
 
+    // ---- M6 Audits: 0-ULP Bit-Exact Verification & Microbenchmarks ----
+    // M6-A: Single-pass N=16 Shared Expert (M=9, 10, 12, 16) vs 2-pass M=8 + (M-8) memcmp==0
+    bool gate_m6_shared_n16_0ulp = true;
+    double shared_m10_n16_us = 0.0, shared_m10_2pass_us = 0.0;
+    {
+        std::vector<uint16_t> h_x16(16 * DS41_HIDDEN_SIZE);
+        for (size_t i = 0; i < h_x16.size(); ++i) {
+            float v = 0.12f * std::sin(static_cast<float>((i * 257 + 31) % 2039)) +
+                      0.03f * std::cos(static_cast<float>((i * 97 + 13) % 1019));
+            h_x16[i] = f32_to_bf16_host(v);
+        }
+        uint16_t* d_x16 = nullptr; CUDA_CHECK(cudaMalloc(&d_x16, h_x16.size() * 2)); track(d_x16);
+        CUDA_CHECK(cudaMemcpy(d_x16, h_x16.data(), h_x16.size() * 2, cudaMemcpyHostToDevice));
+        uint8_t* d_ws16 = nullptr; CUDA_CHECK(cudaMalloc(&d_ws16, 262144)); track(d_ws16);
+        uint16_t* d_out_n16 = nullptr; CUDA_CHECK(cudaMalloc(&d_out_n16, 16 * 4 * DS41_HIDDEN_SIZE * 2)); track(d_out_n16);
+        uint16_t* d_out_ref = nullptr; CUDA_CHECK(cudaMalloc(&d_out_ref, 16 * 4 * DS41_HIDDEN_SIZE * 2)); track(d_out_ref);
+        std::vector<uint16_t> h_init(16 * 4 * DS41_HIDDEN_SIZE);
+        for (size_t i = 0; i < h_init.size(); ++i) h_init[i] = f32_to_bf16_host(0.02f * std::sin(static_cast<float>(i % 509)));
+
+        const int test_ms16[4] = {9, 10, 12, 16};
+        for (int acc_mode = 0; acc_mode <= 2; ++acc_mode) {
+            const size_t tok_stride = (acc_mode == 2) ? (4ULL * DS41_HIDDEN_SIZE) : static_cast<size_t>(DS41_HIDDEN_SIZE);
+            for (int m16 : test_ms16) {
+                const size_t n_elems = static_cast<size_t>(m16) * tok_stride;
+                CUDA_CHECK(cudaMemcpy(d_out_n16, h_init.data(), n_elems * 2, cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(d_out_ref, h_init.data(), n_elems * 2, cudaMemcpyHostToDevice));
+                if (ds41_k3_fused_shared_expert_bf16(
+                        d_x16, layers[0].shared_w13_fp8, layers[0].shared_w13_sf,
+                        layers[0].shared_w2_fp8, layers[0].shared_w2_sf, 32,
+                        d_ws16, d_out_n16, m16, 10.0f, acc_mode, stream) != DS41_OK) {
+                    gate_m6_shared_n16_0ulp = false;
+                }
+                if (ds41_k3_fused_shared_expert_bf16(
+                        d_x16, layers[0].shared_w13_fp8, layers[0].shared_w13_sf,
+                        layers[0].shared_w2_fp8, layers[0].shared_w2_sf, 32,
+                        d_ws16, d_out_ref, 8, 10.0f, acc_mode, stream) != DS41_OK ||
+                    ds41_k3_fused_shared_expert_bf16(
+                        d_x16 + 8 * DS41_HIDDEN_SIZE, layers[0].shared_w13_fp8, layers[0].shared_w13_sf,
+                        layers[0].shared_w2_fp8, layers[0].shared_w2_sf, 32,
+                        d_ws16, d_out_ref + 8 * tok_stride, m16 - 8, 10.0f, acc_mode, stream) != DS41_OK) {
+                    gate_m6_shared_n16_0ulp = false;
+                }
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                std::vector<uint16_t> h_got(n_elems), h_ref(n_elems);
+                CUDA_CHECK(cudaMemcpy(h_got.data(), d_out_n16, n_elems * 2, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(h_ref.data(), d_out_ref, n_elems * 2, cudaMemcpyDeviceToHost));
+                if (std::memcmp(h_got.data(), h_ref.data(), n_elems * 2) != 0) {
+                    gate_m6_shared_n16_0ulp = false;
+                    std::fprintf(stderr, "[M6-SM120] FAIL shared_n16 M=%d acc=%d mismatch!\n", m16, acc_mode);
+                }
+            }
+        }
+        // 40-distinct-layer latency comparison at M=10: single-pass N=16 vs 2-pass M=8+2
+        std::vector<double> us_n16, us_2p;
+        for (int it = 0; it < 20; ++it) {
+            CUDA_CHECK(cudaEventRecord(ev0, stream));
+            for (int l = 0; l < DS41_NUM_LAYERS; ++l) {
+                ds41_k3_fused_shared_expert_bf16(
+                    d_x16, layers[l].shared_w13_fp8, layers[l].shared_w13_sf,
+                    layers[l].shared_w2_fp8, layers[l].shared_w2_sf, 32,
+                    d_ws16, d_out_n16, 10, 10.0f, 0, stream);
+            }
+            CUDA_CHECK(cudaEventRecord(ev1, stream));
+            CUDA_CHECK(cudaEventSynchronize(ev1));
+            float ms = 0.0f; CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+            if (it >= 4) us_n16.push_back(ms * 1000.0 / DS41_NUM_LAYERS);
+
+            CUDA_CHECK(cudaEventRecord(ev0, stream));
+            for (int l = 0; l < DS41_NUM_LAYERS; ++l) {
+                ds41_k3_fused_shared_expert_bf16(
+                    d_x16, layers[l].shared_w13_fp8, layers[l].shared_w13_sf,
+                    layers[l].shared_w2_fp8, layers[l].shared_w2_sf, 32,
+                    d_ws16, d_out_ref, 8, 10.0f, 0, stream);
+                ds41_k3_fused_shared_expert_bf16(
+                    d_x16 + 8 * DS41_HIDDEN_SIZE, layers[l].shared_w13_fp8, layers[l].shared_w13_sf,
+                    layers[l].shared_w2_fp8, layers[l].shared_w2_sf, 32,
+                    d_ws16, d_out_ref + 8 * DS41_HIDDEN_SIZE, 2, 10.0f, 0, stream);
+            }
+            CUDA_CHECK(cudaEventRecord(ev1, stream));
+            CUDA_CHECK(cudaEventSynchronize(ev1));
+            CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+            if (it >= 4) us_2p.push_back(ms * 1000.0 / DS41_NUM_LAYERS);
+        }
+        shared_m10_n16_us = pct(us_n16, 0.50);
+        shared_m10_2pass_us = pct(us_2p, 0.50);
+        std::printf("[M6-SM120] Audit M6-A: Shared N=16 (M=9,10,12,16 x acc=0,1,2) 0-ULP=%s | M=10 40L: single-pass %.2f us/L (%.2f ms/40L) vs 2-pass %.2f us/L (%.2f ms/40L) -> %.2f ms saved!\n",
+                    gate_m6_shared_n16_0ulp ? "PASS" : "FAIL",
+                    shared_m10_n16_us, shared_m10_n16_us * 40.0 / 1000.0,
+                    shared_m10_2pass_us, shared_m10_2pass_us * 40.0 / 1000.0,
+                    (shared_m10_2pass_us - shared_m10_n16_us) * 40.0 / 1000.0);
+    }
+
+    // M6-B: 384-CTA Fused Pregate (with 61 hot slots masked) vs 2-launch Pregate 0-ULP across M=1..8
+    bool gate_m6_pregate_0ulp = true;
+    double pregate_fused_40l_ms = 0.0, pregate_2launch_40l_ms = 0.0;
+    {
+        std::vector<int32_t> h_hot_map(DS41_NUM_EXPERTS, -1);
+        for (int s = 0; s < 61; ++s) h_hot_map[(s * 6 + 3) % DS41_NUM_EXPERTS] = s;
+        int32_t* d_hot_map = nullptr; CUDA_CHECK(cudaMalloc(&d_hot_map, DS41_NUM_EXPERTS * 4)); track(d_hot_map);
+        CUDA_CHECK(cudaMemcpy(d_hot_map, h_hot_map.data(), DS41_NUM_EXPERTS * 4, cudaMemcpyHostToDevice));
+        float* d_sc_f = nullptr; CUDA_CHECK(cudaMalloc(&d_sc_f, DS41_NUM_EXPERTS * 4)); track(d_sc_f);
+        float* d_sc_2 = nullptr; CUDA_CHECK(cudaMalloc(&d_sc_2, DS41_NUM_EXPERTS * 4)); track(d_sc_2);
+        uint32_t* d_seq_f = nullptr; CUDA_CHECK(cudaMalloc(&d_seq_f, 4)); track(d_seq_f);
+        uint32_t* d_seq_2 = nullptr; CUDA_CHECK(cudaMalloc(&d_seq_2, 4)); track(d_seq_2);
+        uint32_t* d_mb_f  = nullptr; CUDA_CHECK(cudaMalloc(&d_mb_f,  8 * 4)); track(d_mb_f);
+        uint32_t* d_mb_2  = nullptr; CUDA_CHECK(cudaMalloc(&d_mb_2,  8 * 4)); track(d_mb_2);
+        uint32_t* d_arr   = nullptr; CUDA_CHECK(cudaMalloc(&d_arr,   4)); track(d_arr);
+        CUDA_CHECK(cudaMemset(d_seq_f, 0, 4));
+        CUDA_CHECK(cudaMemset(d_seq_2, 0, 4));
+        CUDA_CHECK(cudaMemset(d_arr,   0, 4));
+
+        for (int use_bias = 0; use_bias <= 1; ++use_bias) {
+            const float* bias_ptr = use_bias ? layers[0].gate_bias_f32 : nullptr;
+            for (int mt = 1; mt <= 8; ++mt) {
+                CUDA_CHECK(cudaMemset(d_mb_f, 0, 32));
+                CUDA_CHECK(cudaMemset(d_mb_2, 0, 32));
+                if (ds41_k3_mhc_pregate_hint_fused_sm120(
+                        d_streams, layers[0].gate_w_bf16, bias_ptr, d_hot_map,
+                        d_sc_f, d_seq_f, d_mb_f, d_arr, mt, mt, stream) != DS41_OK ||
+                    ds41_k3_mhc_pregate_hint_sm120(
+                        d_streams, layers[0].gate_w_bf16, bias_ptr, d_hot_map,
+                        d_sc_2, d_seq_2, d_mb_2, mt, mt, stream) != DS41_OK) {
+                    gate_m6_pregate_0ulp = false;
+                }
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                std::vector<float> h_sf(DS41_NUM_EXPERTS), h_s2(DS41_NUM_EXPERTS);
+                uint32_t h_mbf[8]{}, h_mb2[8]{}, h_arr = 999u;
+                CUDA_CHECK(cudaMemcpy(h_sf.data(), d_sc_f, DS41_NUM_EXPERTS * 4, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(h_s2.data(), d_sc_2, DS41_NUM_EXPERTS * 4, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(h_mbf, d_mb_f, 32, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(h_mb2, d_mb_2, 32, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(&h_arr, d_arr, 4, cudaMemcpyDeviceToHost));
+                if (h_arr != 0u ||
+                    std::memcmp(h_sf.data(), h_s2.data(), DS41_NUM_EXPERTS * 4) != 0 ||
+                    std::memcmp(h_mbf, h_mb2, 32) != 0) {
+                    gate_m6_pregate_0ulp = false;
+                    std::fprintf(stderr, "[M6-SM120] FAIL pregate384 M=%d bias=%d arr=%u\n", mt, use_bias, h_arr);
+                }
+            }
+        }
+        auto bench_graph_ms = [&](auto fn) -> double {
+            fn();
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            cudaGraph_t g = nullptr; cudaGraphExec_t ge = nullptr;
+            CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+            fn();
+            CUDA_CHECK(cudaStreamEndCapture(stream, &g));
+            CUDA_CHECK(cudaGraphInstantiate(&ge, g, 0));
+            for (int w = 0; w < 5; ++w) CUDA_CHECK(cudaGraphLaunch(ge, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::vector<double> vs;
+            for (int it = 0; it < 30; ++it) {
+                CUDA_CHECK(cudaEventRecord(ev0, stream));
+                CUDA_CHECK(cudaGraphLaunch(ge, stream));
+                CUDA_CHECK(cudaEventRecord(ev1, stream));
+                CUDA_CHECK(cudaEventSynchronize(ev1));
+                float ms = 0.0f; CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+                vs.push_back(ms);
+            }
+            CUDA_CHECK(cudaGraphExecDestroy(ge));
+            CUDA_CHECK(cudaGraphDestroy(g));
+            return pct(vs, 0.50);
+        };
+        pregate_fused_40l_ms = bench_graph_ms([&]() {
+            for (int l = 0; l < DS41_NUM_LAYERS; ++l) {
+                ds41_k3_mhc_pregate_hint_fused_sm120(
+                    d_streams, layers[l].gate_w_bf16, nullptr, d_hot_map,
+                    d_sc_f, d_seq_f, d_mb_f, d_arr, l, 6, stream);
+            }
+        });
+        pregate_2launch_40l_ms = bench_graph_ms([&]() {
+            for (int l = 0; l < DS41_NUM_LAYERS; ++l) {
+                ds41_k3_mhc_pregate_hint_sm120(
+                    d_streams, layers[l].gate_w_bf16, nullptr, d_hot_map,
+                    d_sc_2, d_seq_2, d_mb_2, l, 6, stream);
+            }
+        });
+        std::printf("[M6-SM120] Audit M6-B: 384-CTA Fused Pregate (61 hot masked, M=1..8) 0-ULP=%s | M=6 40L CUDA-Graph: fused %.3f ms vs 2-launch %.3f ms\n",
+                    gate_m6_pregate_0ulp ? "PASS" : "FAIL", pregate_fused_40l_ms, pregate_2launch_40l_ms);
+    }
+
+    // M6-C: 384-CTA Fused Router vs 2-launch v2 Router 0-ULP (M=1..10) + 40L timing
+    bool gate_m6_router_0ulp = true;
+    double router_fused_m6_40l_ms = 0.0, router_v2_m6_40l_ms = 0.0;
+    {
+        float* d_lg1 = nullptr; CUDA_CHECK(cudaMalloc(&d_lg1, 16 * DS41_NUM_EXPERTS * 4)); track(d_lg1);
+        float* d_lg2 = nullptr; CUDA_CHECK(cudaMalloc(&d_lg2, 16 * DS41_NUM_EXPERTS * 4)); track(d_lg2);
+        int32_t* d_id1 = nullptr; CUDA_CHECK(cudaMalloc(&d_id1, 16 * 6 * 4)); track(d_id1);
+        int32_t* d_id2 = nullptr; CUDA_CHECK(cudaMalloc(&d_id2, 16 * 6 * 4)); track(d_id2);
+        float* d_w1 = nullptr; CUDA_CHECK(cudaMalloc(&d_w1, 16 * 6 * 4)); track(d_w1);
+        float* d_w2 = nullptr; CUDA_CHECK(cudaMalloc(&d_w2, 16 * 6 * 4)); track(d_w2);
+        uint32_t* d_rarr = nullptr; CUDA_CHECK(cudaMalloc(&d_rarr, 4)); track(d_rarr);
+        CUDA_CHECK(cudaMemset(d_rarr, 0, 4));
+        for (int mt = 1; mt <= 8; ++mt) {
+            ds41_k3_router_top6_fused(d_streams, layers[0].gate_w_bf16, layers[0].gate_bias_f32, nullptr,
+                                      d_lg1, nullptr, d_id1, d_w1, d_rarr, mt, 1.5f, stream);
+            ds41_k3_router_top6_v2(d_streams, layers[0].gate_w_bf16, layers[0].gate_bias_f32, nullptr,
+                                   d_lg2, nullptr, d_id2, d_w2, mt, 1.5f, stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::vector<int32_t> i1(mt * 6), i2(mt * 6);
+            std::vector<float> w1(mt * 6), w2(mt * 6);
+            uint32_t harr = 999u;
+            CUDA_CHECK(cudaMemcpy(i1.data(), d_id1, mt * 24, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(i2.data(), d_id2, mt * 24, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(w1.data(), d_w1,  mt * 24, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(w2.data(), d_w2,  mt * 24, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(&harr, d_rarr, 4, cudaMemcpyDeviceToHost));
+            if (harr != 0u ||
+                std::memcmp(i1.data(), i2.data(), mt * 24) != 0 ||
+                std::memcmp(w1.data(), w2.data(), mt * 24) != 0) {
+                gate_m6_router_0ulp = false;
+            }
+        }
+        std::vector<double> rmf, rm2;
+        for (int it = 0; it < 25; ++it) {
+            CUDA_CHECK(cudaEventRecord(ev0, stream));
+            for (int l = 0; l < DS41_NUM_LAYERS; ++l) {
+                ds41_k3_router_top6_fused(d_streams, layers[l].gate_w_bf16, layers[l].gate_bias_f32, nullptr,
+                                          d_lg1, nullptr, d_id1, d_w1, d_rarr, 6, 1.5f, stream);
+            }
+            CUDA_CHECK(cudaEventRecord(ev1, stream));
+            CUDA_CHECK(cudaEventSynchronize(ev1));
+            float ms = 0.0f; CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+            if (it >= 5) rmf.push_back(ms);
+
+            CUDA_CHECK(cudaEventRecord(ev0, stream));
+            for (int l = 0; l < DS41_NUM_LAYERS; ++l) {
+                ds41_k3_router_top6_v2(d_streams, layers[l].gate_w_bf16, layers[l].gate_bias_f32, nullptr,
+                                       d_lg2, nullptr, d_id2, d_w2, 6, 1.5f, stream);
+            }
+            CUDA_CHECK(cudaEventRecord(ev1, stream));
+            CUDA_CHECK(cudaEventSynchronize(ev1));
+            CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+            if (it >= 5) rm2.push_back(ms);
+        }
+        router_fused_m6_40l_ms = pct(rmf, 0.50);
+        router_v2_m6_40l_ms = pct(rm2, 0.50);
+        std::printf("[M6-SM120] Audit M6-C: 384-CTA Fused Router vs v2 (M=1..8) 0-ULP=%s | M=6 40L: fused %.3f ms vs v2 %.3f ms\n",
+                    gate_m6_router_0ulp ? "PASS" : "FAIL", router_fused_m6_40l_ms, router_v2_m6_40l_ms);
+    }
+
+    // M6-D: Exact Power-of-2 Reciprocal Multiply Quantization 0-ULP across all sf in [1..254]
+    bool gate_m6_pow2_quant_0ulp = true;
+    {
+        auto ue8m0_f = [](uint8_t s) -> float {
+            uint32_t bits = (s == 0u) ? 0x00400000u : (static_cast<uint32_t>(s) << 23);
+            float f; std::memcpy(&f, &bits, 4); return f;
+        };
+        const float probes[8] = {0.0f, -0.0f, 1.0f, -1.0f, 3.14159265f, -0.1234567f, 448.0f, -12.375f};
+        for (uint32_t sf = 1; sf <= 254; ++sf) {
+            const float scale = ue8m0_f(static_cast<uint8_t>(sf));
+            const float inv = ue8m0_f(static_cast<uint8_t>(254u - sf));
+            for (float base : probes) {
+                const float v = base * scale; // realistic scaled input around block scale
+                if (!std::isfinite(v)) continue;
+                const float q_div = v / scale;
+                const float q_mul = v * inv;
+                if (std::memcmp(&q_div, &q_mul, sizeof(float)) != 0) {
+                    gate_m6_pow2_quant_0ulp = false;
+                }
+            }
+        }
+        std::printf("[M6-SM120] Audit M6-D: Power-of-2 Mul Quant (sf=1..254) 0-ULP=%s\n",
+                    gate_m6_pow2_quant_0ulp ? "PASS" : "FAIL");
+    }
+
+    bool gate_m6_0ulp    = gate_m6_shared_n16_0ulp && gate_m6_pregate_0ulp && gate_m6_router_0ulp && gate_m6_pow2_quant_0ulp;
     bool gate_persist_l2 = (persist_l2_actual == static_cast<size_t>(prop.persistingL2CacheMaxSize));
     bool gate_router     = (router_top6_matches == 6) && (mxf8_tc_rel_l2 <= 5e-3);
     bool gate_k5_ebd     = k5_ebd_bit_exact && (wqb_us_evict_on < wqb_us_evict_off);
     bool gate_op1        = (op1_m6_with_free_prefetch_ms <= 5.85);
     bool gate_op2        = (op2_dspark_interstep_p50 <= 1.58) && gate_op2_real_draft_emit;
-    bool all_pass        = gate_persist_l2 && gate_router && gate_k5_ebd && gate_op1 && gate_op2 && gate_dynamic_sinkhorn;
+    bool all_pass        = gate_persist_l2 && gate_router && gate_k5_ebd && gate_op1 && gate_op2 && gate_dynamic_sinkhorn && gate_m6_0ulp;
 
-    std::printf("[M2-SM120] GATES: persist_l2=%d router+tc=%d k5_ebd=%d op1=%d op2=%d sinkhorn=%d -> OVERALL=%s\n",
-                gate_persist_l2, gate_router, gate_k5_ebd, gate_op1, gate_op2, gate_dynamic_sinkhorn,
+    std::printf("[M2-SM120] GATES: persist_l2=%d router+tc=%d k5_ebd=%d op1=%d op2=%d sinkhorn=%d m6_0ulp=%d -> OVERALL=%s\n",
+                gate_persist_l2, gate_router, gate_k5_ebd, gate_op1, gate_op2, gate_dynamic_sinkhorn, gate_m6_0ulp,
                 all_pass ? "PASS" : "FAIL");
 
     if (!json_out.empty()) {
@@ -806,6 +1073,17 @@ int main(int argc, char** argv) {
             << "  \"gate_router_top6_pass\": " << (gate_router ? "true" : "false") << ",\n"
             << "  \"fused_shared_expert_m6_us_per_layer\": " << shared_per_layer_us << ",\n"
             << "  \"fused_shared_expert_eff_gbs\": " << shared_eff_gbs << ",\n"
+            << "  \"m6_shared_n16_0ulp_pass\": " << (gate_m6_shared_n16_0ulp ? "true" : "false") << ",\n"
+            << "  \"m6_shared_m10_n16_us_per_layer\": " << shared_m10_n16_us << ",\n"
+            << "  \"m6_shared_m10_2pass_us_per_layer\": " << shared_m10_2pass_us << ",\n"
+            << "  \"m6_pregate_384cta_0ulp_pass\": " << (gate_m6_pregate_0ulp ? "true" : "false") << ",\n"
+            << "  \"m6_pregate_fused_m6_40l_ms\": " << pregate_fused_40l_ms << ",\n"
+            << "  \"m6_pregate_2launch_m6_40l_ms\": " << pregate_2launch_40l_ms << ",\n"
+            << "  \"m6_router_384cta_0ulp_pass\": " << (gate_m6_router_0ulp ? "true" : "false") << ",\n"
+            << "  \"m6_router_fused_m6_40l_ms\": " << router_fused_m6_40l_ms << ",\n"
+            << "  \"m6_router_v2_m6_40l_ms\": " << router_v2_m6_40l_ms << ",\n"
+            << "  \"m6_pow2_quant_0ulp_pass\": " << (gate_m6_pow2_quant_0ulp ? "true" : "false") << ",\n"
+            << "  \"gate_m6_0ulp_pass\": " << (gate_m6_0ulp ? "true" : "false") << ",\n"
             << "  \"k5_ebd_bit_exact\": " << (k5_ebd_bit_exact ? "true" : "false") << ",\n"
             << "  \"k5_wqb_after_290mb_evict_first_on_us\": " << wqb_us_evict_on << ",\n"
             << "  \"k5_wqb_after_290mb_evict_first_off_us\": " << wqb_us_evict_off << ",\n"

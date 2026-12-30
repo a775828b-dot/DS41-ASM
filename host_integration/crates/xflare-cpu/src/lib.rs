@@ -440,6 +440,52 @@ unsafe extern "C" {
         dn_r0: u32,
         dn_r1: u32,
     );
+    fn ds41_zen4_bulk_gu_rows(
+        gu_base: *const u8,
+        esc_static: *const u8,
+        esc_static_len: u64,
+        esc_dyn: *const u8,
+        esc_dyn_len: u64,
+        x_bf16: *const u16,
+        toks_u16: *const u16,
+        mid_bf16_base: *mut u16,
+        mid_stride: u32,
+        m_tot: u32,
+        hidden: u32,
+        r0: u32,
+        r1: u32,
+        act_kind: u32,
+        act_limit: f32,
+        act_up_cap: f32,
+        scale_2b: u32,
+    );
+    fn ds41_zen4_bulk_dn_strip(
+        dn_ptrs: *const *const u8,
+        exps: *const BulkExpert,
+        n_exp: u32,
+        start_exp: u32,
+        esc_static: *const u8,
+        esc_static_len: u64,
+        esc_dyn: *const u8,
+        esc_dyn_len: u64,
+        mid_base: *const u16,
+        mid_stride: u32,
+        compact_idx: *const u16,
+        weights: *const f32,
+        acc_buf: *mut f32,
+        n_touched: u32,
+        inter: u32,
+        r0: u32,
+        r1: u32,
+        scale_2b: u32,
+        unique_toks: *const u16,
+        tok_to_compact: *const u16,
+        out_bf16: *mut u16,
+        n_tok: u32,
+        hidden: u32,
+        out_col: u32,
+        no_hot_read: u32,
+    );
     fn ds41_vram_pool_set_persisting_l2(
         pool: *mut std::ffi::c_void,
         want_bytes: u64,
@@ -447,14 +493,35 @@ unsafe extern "C" {
     ) -> i32;
 }
 
-/// Dynamically clamp SM120a persisting L2 cache size on the active CUcontext to <= 60.0 MiB
+/// M6: C++ AVX-512 BulkMoeForward mode (`DS41_ZEN4_BULK_CPP`: 0=Rust default — empirically +6.1% faster at
+/// c=1 512/1K and bit-exact 0-ULP with xflare-serve; 1=C++ strict pre-unpacked L1D; 2=C++ 8-NUMA staggered for
+/// large-m_tot multi-stream prefill, clamped to 1 when `DS41_EBD_DETERMINISTIC=1`).
+#[inline]
+fn ds41_zen4_bulk_cpp_mode() -> u32 {
+    static MODE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let det = std::env::var("DS41_EBD_DETERMINISTIC").ok().as_deref() == Some("1");
+        let raw = std::env::var("DS41_ZEN4_BULK_CPP")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        if det && raw >= 2 { 1 } else { raw }
+    })
+}
+
+/// Dynamically clamp SM120a persisting L2 cache size on the active CUcontext (default 60 MiB on PRO 5000,
+/// overridable via `DS41_PERSISTING_L2_MIB` and hardware-clamped to `persistingL2CacheMaxSize`)
 /// via `libds41_asm.so` (`ds41_vram_pool_set_persisting_l2`).
 pub fn ds41_clamp_persisting_l2_60mib() -> Option<u64> {
+    let want_mib: u64 = std::env::var("DS41_PERSISTING_L2_MIB")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(60);
     let mut actual: u64 = 0;
     let rc = unsafe {
         ds41_vram_pool_set_persisting_l2(
             std::ptr::null_mut(),
-            60 * 1024 * 1024,
+            want_mib.saturating_mul(1024 * 1024),
             &mut actual as *mut u64,
         )
     };
@@ -1848,9 +1915,9 @@ struct SharedExec {
     bulk_compact_idx_ptr: AtomicU64,
     bulk_unique_toks_ptr: AtomicU64,
     bulk_tok_to_compact_ptr: AtomicU64,
-    bulk_lane_mask: AtomicU32,
+    bulk_lane_mask: AtomicU64,
     bulk_active_cnt: AtomicU32,
-    bulk_lane_rank: [std::sync::atomic::AtomicU8; 32],
+    bulk_lane_rank: [std::sync::atomic::AtomicU8; 64],
     split_repack_inflight: AtomicU32,
     split_repack_lanes: AtomicU32,
 
@@ -4429,7 +4496,7 @@ fn run_worker_job(
 
     if kind == TaskKind::BulkMoeForward as u32 {
         let lane_mask = exec.bulk_lane_mask.load(Ordering::Acquire);
-        if lane >= 32 || (lane_mask & (1u32 << lane)) == 0 {
+        if lane >= 64 || (lane_mask & (1u64 << lane)) == 0 {
             return;
         }
         let lanes = exec.bulk_active_cnt.load(Ordering::Acquire);
@@ -4438,20 +4505,32 @@ fn run_worker_job(
         let n_exp = exec.bulk_num_experts.load(Ordering::Relaxed) as usize;
         let n_touched = exec.bulk_num_touched.load(Ordering::Relaxed) as usize;
         let experts = exec.bulk_experts_ptr.load(Ordering::Relaxed) as *const BulkExpert;
-        let is_s2b = if n_exp > 0 {
+        let (is_mxfp4, is_s2b) = if n_exp > 0 {
             let e0 = unsafe { (*experts).expert_id as usize };
-            exec.shards[node].expert_format(e0) == ExpertFormat::Mxfp4Scale2b
+            let f0 = exec.shards[node].expert_format(e0);
+            (f0.is_mxfp4(), f0 == ExpertFormat::Mxfp4Scale2b)
         } else {
-            true
+            (true, true)
+        };
+        let bulk_cpp_mode = ds41_zen4_bulk_cpp_mode();
+        let (act_kind, act_limit, act_up_cap) = match exec.geom.act {
+            GatedAct::SwiGlu => (0u32, 0.0f32, 0.0f32),
+            GatedAct::ClampedSwiGlu { limit } => (1u32, limit, 0.0f32),
+            GatedAct::SiTU { gate_cap, up_cap } => (2u32, gate_cap, up_cap),
         };
 
-        // Phase A: Gate/Up across <=64-token sliced cold experts (32-row = 64B full cache line,
+        // Phase A: Gate/Up across <=128-token sliced cold experts (32-row = 64B full cache line,
         // 1-block atomic fetch_add -> ZERO straggler imbalance even when max_m = 1,553!)
         let n_pa = exec.bulk_num_phase_a.load(Ordering::Relaxed) as usize;
         let pa_tasks = exec.bulk_phase_a_ptr.load(Ordering::Relaxed) as *const BulkExpert;
         let row_blk = if i_n % 32 == 0 { 32 } else { 4 };
         let blocks_per_exp = i_n / row_blk;
         let total_blocks = n_pa * blocks_per_exp;
+        let mid_stride = exec.geom.inter + BULK_MID_PAD;
+        let x_base = exec.bulk_x_bf16.load(Ordering::Relaxed) as *const u16;
+        let toks_base = exec.bulk_tokens_ptr.load(Ordering::Relaxed) as *const u16;
+        let mid_base_mut = exec.bulk_mid_bf16.load(Ordering::Relaxed) as *mut u16;
+        let shard = &exec.shards[node];
         loop {
             let b_idx = exec.node_phase_a_next[node].0.fetch_add(1, Ordering::Relaxed) as usize;
             if b_idx >= total_blocks {
@@ -4462,7 +4541,28 @@ fn run_worker_job(
             let r1 = (r0 + row_blk).min(i_n);
             let be = unsafe { *pa_tasks.add(e) };
             unsafe {
-                if is_s2b {
+                if bulk_cpp_mode > 0 && is_mxfp4 {
+                    let tok_off = be.tok_off as usize;
+                    ds41_zen4_bulk_gu_rows(
+                        shard.gate_up_ptr(be.expert_id as usize),
+                        shard.escape_static.as_ptr(),
+                        shard.escape_static.len() as u64,
+                        shard.escape_dyn.as_ptr(),
+                        shard.escape_dyn.len() as u64,
+                        x_base,
+                        toks_base.add(tok_off),
+                        mid_base_mut.add(tok_off * mid_stride + shard.inter_col_offset + r0),
+                        mid_stride as u32,
+                        be.m,
+                        exec.geom.hidden as u32,
+                        r0 as u32,
+                        r1 as u32,
+                        act_kind,
+                        act_limit,
+                        act_up_cap,
+                        if is_s2b { 1u32 } else { 0u32 },
+                    );
+                } else if is_s2b {
                     run_bulk_gate_up_rows::<true>(exec, node, be, r0, r1);
                 } else {
                     run_bulk_gate_up_rows::<false>(exec, node, be, r0, r1);
@@ -4512,7 +4612,45 @@ fn run_worker_job(
                     acc_buf.resize(need, 0.0f32);
                 }
                 unsafe {
-                    if is_s2b {
+                    if bulk_cpp_mode > 0 && is_mxfp4 && n_exp <= 512 {
+                        let mut dn_ptrs = [ptr::null::<u8>(); 512];
+                        for e in 0..n_exp {
+                            let be = *experts.add(e);
+                            dn_ptrs[e] = shard.down_ptr(be.expert_id as usize);
+                        }
+                        let start_exp = if bulk_cpp_mode >= 2 && exec.num_nodes > 1 && n_exp > 1 {
+                            ((node * n_exp) / exec.num_nodes) as u32
+                        } else {
+                            0u32
+                        };
+                        ds41_zen4_bulk_dn_strip(
+                            dn_ptrs.as_ptr(),
+                            experts,
+                            n_exp as u32,
+                            start_exp,
+                            shard.escape_static.as_ptr(),
+                            shard.escape_static.len() as u64,
+                            shard.escape_dyn.as_ptr(),
+                            shard.escape_dyn.len() as u64,
+                            exec.bulk_mid_bf16.load(Ordering::Relaxed) as *const u16,
+                            mid_stride as u32,
+                            exec.bulk_compact_idx_ptr.load(Ordering::Relaxed) as *const u16,
+                            exec.bulk_weights_ptr.load(Ordering::Relaxed) as *const f32,
+                            acc_buf.as_mut_ptr(),
+                            n_touched as u32,
+                            exec.geom.inter as u32,
+                            r0 as u32,
+                            r1 as u32,
+                            if is_s2b { 1u32 } else { 0u32 },
+                            exec.bulk_unique_toks_ptr.load(Ordering::Relaxed) as *const u16,
+                            exec.bulk_tok_to_compact_ptr.load(Ordering::Relaxed) as *const u16,
+                            exec.bulk_out_bf16.load(Ordering::Relaxed) as *mut u16,
+                            exec.bulk_num_tokens.load(Ordering::Relaxed),
+                            exec.geom.hidden as u32,
+                            (shard.hidden_col_offset + r0) as u32,
+                            if exec.bulk_no_hot_read.load(Ordering::Relaxed) { 1u32 } else { 0u32 },
+                        );
+                    } else if is_s2b {
                         run_bulk_down_strip::<true>(exec, node, r0, r1, &mut acc_buf[..need]);
                     } else {
                         run_bulk_down_strip::<false>(exec, node, r0, r1, &mut acc_buf[..need]);
@@ -4687,12 +4825,12 @@ fn run_worker_job(
         let run_phase_b_slice = |r0: usize, r1: usize| {
             let out_col = h_col_off + r0;
             let width = r1 - r0;
-            // Round 4: Core-private L1D stack accumulator (`<= 24 KiB`) eliminates 100% of cross-NUMA
-            // XGMI RMW traffic to Node-0 `out_f32` on all `c=1..c=4` decode calls (100% bit-exact!).
-            const L1_MAX_TOK: usize = 64;
-            const L1_MAX_W: usize = 96;
-            if !out_bf16_ptr.is_null() && n_tok <= L1_MAX_TOK && width <= L1_MAX_W {
-                let mut local_buf = std::mem::MaybeUninit::<[f32; L1_MAX_TOK * L1_MAX_W]>::uninit();
+            // M6: Dynamic 24 KiB L1D stack accumulator (`n_tok <= 256 && n_tok * width <= 6144`):
+            // eliminates cross-NUMA XGMI RMW traffic to Node-0 `out_f32` up to T<=128 at width<=48 (100% bit-exact!).
+            const L1_MAX_TOK: usize = 256;
+            const L1_BUF_ELEMS: usize = 6144;
+            if !out_bf16_ptr.is_null() && n_tok <= L1_MAX_TOK && n_tok * width <= L1_BUF_ELEMS {
+                let mut local_buf = std::mem::MaybeUninit::<[f32; L1_BUF_ELEMS]>::uninit();
                 let lp = local_buf.as_mut_ptr() as *mut f32;
                 unsafe {
                     for t in 0..n_tok {
@@ -4721,8 +4859,8 @@ fn run_worker_job(
             }
             // Also use L1D stack accumulator for multi-pass FP32 accumulation (`cold_tier` Pass 1/2
             // and `CpuShareEngine`): eliminates cross-NUMA xGMI RMW on Node-0 `out_f32`!
-            if out_bf16_ptr.is_null() && n_tok <= L1_MAX_TOK && width <= L1_MAX_W {
-                let mut local_buf = std::mem::MaybeUninit::<[f32; L1_MAX_TOK * L1_MAX_W]>::uninit();
+            if out_bf16_ptr.is_null() && n_tok <= L1_MAX_TOK && n_tok * width <= L1_BUF_ELEMS {
+                let mut local_buf = std::mem::MaybeUninit::<[f32; L1_BUF_ELEMS]>::uninit();
                 let lp = local_buf.as_mut_ptr() as *mut f32;
                 unsafe {
                     for t in 0..n_tok {
@@ -5995,7 +6133,7 @@ impl HostExpertEngine {
             bulk_compact_idx_ptr: AtomicU64::new(0),
             bulk_unique_toks_ptr: AtomicU64::new(0),
             bulk_tok_to_compact_ptr: AtomicU64::new(0),
-            bulk_lane_mask: AtomicU32::new(u32::MAX),
+            bulk_lane_mask: AtomicU64::new(u64::MAX),
             bulk_active_cnt: AtomicU32::new(lanes_per_node as u32),
             bulk_lane_rank: std::array::from_fn(|i| std::sync::atomic::AtomicU8::new(i as u8)),
             split_repack_inflight: AtomicU32::new(0),
@@ -7181,7 +7319,10 @@ impl HostExpertEngine {
                         let w = r1.saturating_sub(r0);
                         if w > max_dn_w { max_dn_w = w; }
                     }
-                    let out_f32_ptr = if !out_bf16_ptr.is_null() && n_tok <= 64 && max_dn_w <= 96 {
+                    let out_f32_ptr = if !out_bf16_ptr.is_null()
+                        && n_tok <= 256
+                        && (n_tok as usize) * (max_dn_w as usize) <= 6144
+                    {
                         std::ptr::null_mut()
                     } else {
                         raw_out_f32
@@ -7892,12 +8033,11 @@ impl HostExpertEngine {
                     r0_ring_handle = Some(hdl);
                 }
             }
-            // DS41-ASM M4b Trap 1 fix: isolate Full-1M SAM + REST strictly on idle I/O SMT core 126 ([70,71,...,126,127]).
-            let sam_pin = Some(126usize);
+            // Dynamic trailing idle non-compute I/O SMT core (126 on 128T, 382 on 384T)
             sam_handle = sam::spawn_sam_worker(
                 mb as *const mailbox::XFlareMailbox as usize,
                 Arc::clone(&peer_stop),
-                sam_pin,
+                None,
             );
             r0_stage_cpus = r0_pool;
             if tp_world > 1 {
@@ -9014,11 +9154,12 @@ impl HostExpertEngine {
                                             }
                                         }
                                         let t_c0 = std::time::Instant::now();
+                                        let bulk_cap = self.exec.max_lanes_per_node.min(64).max(1);
                                         let lanes = std::env::var("XFLARE_BULK_LANES")
                                             .ok()
                                             .and_then(|v| v.trim().parse::<usize>().ok())
-                                            .map(|v| v.clamp(1, self.exec.lanes_per_node))
-                                            .unwrap_or(self.exec.lanes_per_node);
+                                            .map(|v| v.clamp(1, bulk_cap))
+                                            .unwrap_or(self.exec.lanes_per_node.min(bulk_cap));
                                         let isolate_on = std::env::var("DS41_SPLIT_ISOLATE")
                                             .map(|v| v == "1")
                                             .unwrap_or(false);
@@ -9027,24 +9168,24 @@ impl HostExpertEngine {
                                         } else {
                                             0
                                         };
-                                        let mut lane_mask: u32 = 0;
+                                        let mut lane_mask: u64 = 0;
                                         let mut active_cnt: u32 = 0;
                                         if rep_r > 0 && self.exec.phys_cores_per_node == 8 && lanes >= 8 {
                                             let keep_phys = 8usize.saturating_sub(rep_r).max(1);
                                             for l in 0..keep_phys.min(lanes) {
-                                                lane_mask |= 1u32 << l;
+                                                lane_mask |= 1u64 << l;
                                                 self.exec.bulk_lane_rank[l].store(active_cnt as u8, Ordering::Relaxed);
                                                 active_cnt += 1;
                                             }
                                             let smt_end = (8 + keep_phys.min(6)).min(lanes);
                                             for l in 8..smt_end {
-                                                lane_mask |= 1u32 << l;
+                                                lane_mask |= 1u64 << l;
                                                 self.exec.bulk_lane_rank[l].store(active_cnt as u8, Ordering::Relaxed);
                                                 active_cnt += 1;
                                             }
                                         } else {
-                                            for l in 0..lanes.min(32) {
-                                                lane_mask |= 1u32 << l;
+                                            for l in 0..lanes.min(64) {
+                                                lane_mask |= 1u64 << l;
                                                 self.exec.bulk_lane_rank[l].store(active_cnt as u8, Ordering::Relaxed);
                                                 active_cnt += 1;
                                             }
@@ -9054,8 +9195,19 @@ impl HostExpertEngine {
                                         self.seq += 1;
                                         let job_seq = self.seq;
                                         self.exec.publish_job(job_seq, lanes, TaskKind::BulkMoeForward);
+                                        if lanes > self.exec.lanes_per_node {
+                                            self.exec.smt_wake_calls.fetch_add(1, Ordering::Relaxed);
+                                            self.exec
+                                                .smt_job_seq
+                                                .0
+                                                .swap(pack_job(job_seq, lanes, TaskKind::BulkMoeForward, false), Ordering::SeqCst);
+                                            if self.exec.smt_parked.0.load(Ordering::SeqCst) > 0 {
+                                                self.exec.smt_futex.0.fetch_add(1, Ordering::SeqCst);
+                                                futex_wake_all(&self.exec.smt_futex);
+                                            }
+                                        }
                                         let disp_lane = self.exec.lanes_per_node - 1;
-                                        if disp_lane < 32 && (lane_mask & (1u32 << disp_lane)) != 0 {
+                                        if disp_lane < 64 && (lane_mask & (1u64 << disp_lane)) != 0 {
                                             run_worker_job(
                                                 &self.exec,
                                                 0,
@@ -9067,7 +9219,7 @@ impl HostExpertEngine {
                                                 &mut self.blackhole,
                                             );
                                         }
-                                        let sleep_wait = disp_lane >= 32 || (lane_mask & (1u32 << disp_lane)) == 0;
+                                        let sleep_wait = disp_lane >= 64 || (lane_mask & (1u64 << disp_lane)) == 0;
                                         for n in 0..self.exec.num_nodes {
                                             while self.exec.node_done_seq[n].0.load(Ordering::Acquire) < job_seq {
                                                 if sleep_wait {

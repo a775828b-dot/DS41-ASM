@@ -1,0 +1,207 @@
+{
+  "milestone": "M6",
+  "title": "Deterministic 0-ULP Single-Stream (c=1, 1M) SM120a + Zen 4 + Zero-RFO Stage-DMA Speedup & Cross-Topology Generalization",
+  "synthetic": false,
+  "generated_at_iso": "2026-12-30T20:55:00+08:00",
+  "hardware_reference": {
+    "gpu": "NVIDIA RTX PRO 5000 Blackwell 72 GB (SM120a, 110 SMs, 300 W, 1.222 TB/s GDDR7)",
+    "cpu": "Dual-Socket 32-Core Zen 4 (64C/128T, 8-NUMA DDR5-4800, AVX-512 BF16+VBMI)",
+    "storage": "2x Optane P5800X + 4x PCIe 5.0 NVMe",
+    "os_tuning": "OS Scheme B (112 compute CPUs performance + pm_qos=10us, 16 I/O SMT CPUs schedutil + n/a)"
+  },
+  "core_artifact": {
+    "name": "m6_vl_core",
+    "graphs": 51,
+    "kernels": 1243,
+    "modules": 873,
+    "hot_slots": 61,
+    "draft_tokens": 9,
+    "vision_32l_vit": true,
+    "on_disk_footprint_gib": 67,
+    "engram_optane_ro_bind_mount": true,
+    "vram_kv_tokens": 2343808,
+    "host_prefix_kv_gib": 14.0,
+    "engram_row_cache_gib": 16.0
+  },
+  "kernel_and_unit_verifications": {
+    "sm120a_elf_and_spill_audit": {
+      "elf_flags_unique": ["0x6007802"],
+      "all_sm120a_0x6007802": true,
+      "libds41_asm_kernels": 171,
+      "k3_cubin_kernels": 72,
+      "stack_spill_violations": 0,
+      "zero_stack_zero_spill": true,
+      "max_k3_static_smem_bytes": 32768
+    },
+    "sm120a_megakernel_unit": {
+      "persisting_l2_max_bytes": 62914560,
+      "persisting_l2_active_bytes": 62914560,
+      "shared_n16_0ulp_pass": true,
+      "shared_m10_n16_single_pass_us_per_layer": 36.315,
+      "shared_m10_legacy_2pass_us_per_layer": 67.766,
+      "shared_m10_40l_saved_ms_per_step": 1.258,
+      "shared_m6_4stage_us_per_layer": 33.822,
+      "shared_m6_4stage_eff_gbs": 1079.17,
+      "pregate_384cta_wbuf5_0ulp_pass": true,
+      "pregate_fused_40l_m6_ms": 0.368,
+      "router_384cta_0ulp_pass": true,
+      "pow2_mul_quant_0ulp_pass": true,
+      "op1_40l_m6_with_persist_l2_p50_ms": 5.311,
+      "op2_3l_dspark_interstep_p50_ms": 1.561,
+      "pass": true
+    },
+    "zen4_engine_unit": {
+      "unpack_4096_mismatches": 0,
+      "real_s2b_kernel_0ulp_diffs": 0,
+      "real_s2b_max_rel_l2": 1.16e-8,
+      "dynamic_24kib_l1d_t64_t96_t128_0ulp_pass": true,
+      "phase_a_fast_sync_whole_expert_0ulp_pass": true,
+      "bulk_moe_cpp_real_8numa_s2b_0ulp_pass": true,
+      "c_route_marginal_us": 2.2,
+      "l3_prestash_p50_us": 188.707,
+      "prestash_speedup_pct": 32.98,
+      "xflare_cpu_cargo_tests_passed": 42,
+      "xflare_cpu_cargo_tests_failed": 0,
+      "zero_rfo_stage_dma_eff_gbs": 55.7,
+      "zero_rfo_repack_eff_gbs": 95.9
+    }
+  },
+  "accuracy_gates": {
+    "phase0_zero_path_self_check": {
+      "path_env": "",
+      "zero_path_verified": true,
+      "vram_dry_run_ok": true,
+      "vram_dry_run_evictions": 0,
+      "ldd_zero_python_or_torch": true,
+      "dsml_param_close_us": [1, 4, 0],
+      "elapsed_ms": 660.12,
+      "pass": true
+    },
+    "copy_test_c1_t0": {
+      "mismatches": 0,
+      "chunks": 8,
+      "pass": true
+    },
+    "nll_50k_deterministic_closure": {
+      "total_corpus_context_tokens": 50868,
+      "segments": 471,
+      "tokenize_parity_checked": "30/30",
+      "m6_aot_gateway_first_token_nll": 0.995946,
+      "same_core_fullpath_ref_nll": 0.995939,
+      "abs_delta_nll_same_core": 7e-6,
+      "first_token_exact_match": "469/471",
+      "max_segment_abs_logprob_diff": 0.29578018,
+      "m5_archived_fullpath_ref_nll": 1.01594,
+      "m5_archived_cand_nll": 1.016006,
+      "signed_delta_nll_vs_archived_m5": -0.019994,
+      "gate_abs_delta_nll_max": 0.001,
+      "pass": true
+    },
+    "dsml_zero_buffer_sse_9_of_9": {
+      "passed_cases": 9,
+      "total_cases": 9,
+      "param_close_to_sse_p50_us": 11.0,
+      "param_close_to_sse_p99_us": 36.0,
+      "param_close_to_sse_max_us": 39,
+      "gate_max_us": 1000.0,
+      "pass": true
+    },
+    "vision_32l_vit_and_sentinel_6_of_6": {
+      "vit_qa_passed": 6,
+      "vit_qa_total": 6,
+      "png_reencode_sentinel_hit": true,
+      "png_reencode_cached_tokens": 213,
+      "multimodal_65turn_false_prefix_invalidations": 0,
+      "multimodal_65turn_median_ms": 119.52,
+      "pass": true
+    },
+    "memory_and_restore_invariants": {
+      "boot_elapsed_s": 28.55,
+      "gpu_loaded_mib": 72620,
+      "gpu_total_mib": 73415,
+      "proc_vmswap_kb": 0,
+      "proc_vmlck_gib": 0.0,
+      "hugepages_total": 0,
+      "hot_slot_vmm_evictions": 0,
+      "after_stop_gpu_used_mib": 2,
+      "after_stop_gpu_compute_procs": 0,
+      "after_stop_cpu_governors": {"schedutil": 128},
+      "after_stop_cpu_pm_qos": {"n/a": 128},
+      "pass": true
+    },
+    "all_accuracy_gates_pass": true
+  },
+  "speed_vs_m5_baseline": {
+    "cold_prefill_curve": [
+      {"label": "512", "prompt_tokens": 511, "m6_ttft_ms": 617.77, "m6_tok_s": 827.17, "m5_tok_s": 782.83, "delta_pct": 5.66},
+      {"label": "1K", "prompt_tokens": 1024, "m6_ttft_ms": 920.46, "m6_tok_s": 1112.49, "m5_tok_s": 920.67, "delta_pct": 20.83},
+      {"label": "2K", "prompt_tokens": 2048, "m6_ttft_ms": 1237.34, "m6_tok_s": 1655.17, "m5_tok_s": 1687.4, "delta_pct": -1.91},
+      {"label": "4K", "prompt_tokens": 4096, "m6_ttft_ms": 1434.44, "m6_tok_s": 2855.46, "m5_tok_s": 2869.82, "delta_pct": -0.5},
+      {"label": "8K", "prompt_tokens": 8192, "m6_ttft_ms": 2265.46, "m6_tok_s": 3616.04, "m5_tok_s": 4276.63, "delta_pct": -15.45},
+      {"label": "64K", "prompt_tokens": 65537, "m6_ttft_ms": 6336.0, "m6_tok_s": 10343.59, "m5_tok_s": 10099.99, "delta_pct": 2.41},
+      {"label": "128K", "prompt_tokens": 131073, "m6_ttft_ms": 11220.47, "m6_tok_s": 11681.59, "m5_tok_s": 10994.25, "delta_pct": 6.25},
+      {"label": "512K", "prompt_tokens": 524478, "m6_ttft_ms": 44977.5, "m6_tok_s": 11660.9, "m5_tok_s": 11649.41, "delta_pct": 0.1},
+      {"label": "1M", "prompt_tokens": 1004193, "m6_ttft_ms": 93417.22, "m6_tok_s": 10749.55, "m5_tok_s": 10650.89, "delta_pct": 0.93}
+    ],
+    "inc_1m_plus_256_e2e": {
+      "cold_raw_prefix_prompt_tokens": 1005298,
+      "cold_raw_prefix_tok_s": 10813.6,
+      "cached_tokens_median": 1005301,
+      "inc_tok_hit": "RawBlake3FastPath",
+      "m6_median_client_e2e_ttft_ms": 447.41,
+      "m6_min_client_e2e_ttft_ms": 418.79,
+      "m6_median_gateway_frontend_ms": 2.268,
+      "m5_median_client_e2e_ttft_ms": 413.7,
+      "gate_ttft_ms_max": 568.2,
+      "pass": true
+    },
+    "fixed_width_128k_step_latency": {
+      "M4": {
+        "actual_M": 3.982,
+        "verify_rounds": 990,
+        "pooled_step_ms_p50": 20.095,
+        "seg1_step_ms_p50": 19.453,
+        "replay_gpu_ms_per_round": 20.252,
+        "m5_ref_ms": 19.375
+      },
+      "M6": {
+        "actual_M": 5.975,
+        "verify_rounds": 1129,
+        "pooled_step_ms_p50": 22.401,
+        "seg1_step_ms_p50": 22.194,
+        "seg2_step_ms_p50": 22.33,
+        "replay_gpu_ms_per_round": 22.968,
+        "m5_ref_ms": 22.296
+      },
+      "M10": {
+        "actual_M": 9.89,
+        "verify_rounds": 1315,
+        "pooled_step_ms_p50": 26.766,
+        "seg1_step_ms_p50": 26.388,
+        "seg2_step_ms_p50": 26.557,
+        "replay_gpu_ms_per_round": 27.786,
+        "note": "Single-pass N=16 shared-expert kernel eliminates 2-pass 1.46 GB shared weight re-read (-1.258 ms/step across 40L)"
+      }
+    },
+    "c1_decode_throughput": {
+      "open_prose_128k": {
+        "pooled_tok_s": 102.73,
+        "median_tok_s": 99.97,
+        "seg1_tok_s": 126.72,
+        "step_ms_p50_range": [20.377, 21.374]
+      },
+      "coding_agent_1m": {
+        "ctx_tokens": 1003911,
+        "all_6seg_pooled_tok_s": 242.71,
+        "all_6seg_median_tok_s": 253.43,
+        "warm_seg3_to_6_pooled_tok_s": 260.36,
+        "peak_tok_s": 268.43,
+        "min_seg_step_p50_ms": 32.722,
+        "m5_pooled_tok_s": 256.99,
+        "m5_median_tok_s": 268.37,
+        "m5_soak_30turn_tok_s": 233.57,
+        "note": "seg1/seg2 immediately followed Chinese prose without coding hot-slot warmup; warm seg3-6 reach 260.4 tok/s avg / 268.4 tok/s peak / 32.72 ms step_p50"
+      }
+    }
+  }
+}

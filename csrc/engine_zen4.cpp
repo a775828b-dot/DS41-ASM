@@ -871,8 +871,26 @@ inline int cpu_for_node_lane(int node, int lane) {
     // lanes 0..7 = ALL 8 physical cores on this node (64 phys cores total across 8 nodes!);
     // lanes 8..13 = 6 SMT siblings on this node (48 SMT siblings total = 112 compute threads!),
     // leaving 2 SMT siblings/node (16 CPUs total) untouched on schedutil for I/O (OS Scheme B)!
-    if (lane < 8) return node * 8 + lane;
-    return 64 + node * 8 + (lane - 8);
+    static const long nprocs = ::sysconf(_SC_NPROCESSORS_ONLN);
+    if (nprocs == 128 && lane < 16) {
+        if (lane < 8) return node * 8 + lane;
+        return 64 + node * 8 + (lane - 8);
+    }
+    // Generic multi-NUMA topology fallback (supports up to DS41_ZEN4_MAX_LANES=48 on 192C/384T hosts!)
+    struct bitmask* bm = ::numa_allocate_cpumask();
+    int picked = (nprocs > 0) ? ((node * 16 + lane) % static_cast<int>(nprocs)) : lane;
+    if (bm && ::numa_node_to_cpus(node, bm) == 0) {
+        std::vector<int> cpus;
+        const unsigned int nbits = bm->size;
+        for (unsigned int c = 0; c < nbits; ++c) {
+            if (::numa_bitmask_isbitset(bm, c)) cpus.push_back(static_cast<int>(c));
+        }
+        if (!cpus.empty()) {
+            picked = cpus[static_cast<size_t>(lane) % cpus.size()];
+        }
+    }
+    if (bm) ::numa_free_cpumask(bm);
+    return picked;
 }
 
 inline void futex_wait_u32(std::atomic<uint32_t>* addr, uint32_t expected) {
@@ -1358,7 +1376,10 @@ void ds41_zen4_worker_moe_s2b(
         }
         const uint32_t rows_done = r1 - r0;
         if (use_barrier_free) {
-            if (sync->exp_node_rows_done[g][node].v.fetch_add(rows_done, std::memory_order_acq_rel) + rows_done == i_n) {
+            if (r0 == 0u && r1 == i_n) {
+                // M6 FAST_SYNC: single lane owns all i_n rows of expert g on this node -> zero exp_node_rows_done atomic RMW!
+                sync->exp_nodes_ready[g].v.fetch_add(1u, std::memory_order_release);
+            } else if (sync->exp_node_rows_done[g][node].v.fetch_add(rows_done, std::memory_order_acq_rel) + rows_done == i_n) {
                 sync->exp_node_rows_done[g][node].v.store(0u, std::memory_order_relaxed);
                 sync->exp_nodes_ready[g].v.fetch_add(1u, std::memory_order_release);
             }
@@ -1393,11 +1414,11 @@ void ds41_zen4_worker_moe_s2b(
     const uint32_t h = ctx->hidden;
     const uint32_t out_col = ctx->hidden_col_off + dn_r0;
     const uint32_t n_tok = ctx->num_tokens;
-    constexpr uint32_t kL1MaxTok = 64;
-    constexpr uint32_t kL1MaxW = 96;
+    constexpr uint32_t kL1MaxTok = 256;
+    constexpr uint32_t kL1BufElems = 6144; // Fixed 24 KiB L1D stack buffer (covers T<=128 at width<=48!)
 
-    if (n_tok <= kL1MaxTok && width <= kL1MaxW) {
-        alignas(64) float local_buf[kL1MaxTok * kL1MaxW];
+    if (n_tok <= kL1MaxTok && static_cast<size_t>(n_tok) * static_cast<size_t>(width) <= kL1BufElems) {
+        alignas(64) float local_buf[kL1BufElems];
         if (ctx->out_bf16 != nullptr) {
             const __m512 z0 = _mm512_setzero_ps();
             for (uint32_t t = 0; t < n_tok; ++t) {
@@ -1881,6 +1902,707 @@ void ds41_zen4_engine_destroy(ds41_zen4_engine_t* eng) {
         eng->shards[n].close_ro();
     }
     delete eng;
+}
+
+} // extern "C"
+
+// ============================================================================
+// M6: C++ AVX-512 BulkMoeForward Pre-Unpacked L1D Fused Microkernels (0-ULP!)
+//   - Eliminates redundant per-MT MXFP4 LUT unpacking in bulk prefill (M_e = 5..128)
+//   - Phase A: L1D-hot 20 KiB pre-unpacked Gate+Up BF16 row x MT=8 pure VDPBF16PS
+//   - Phase B: L1D-hot 18 KiB 4-row pre-unpacked Down BF16 x MT=4 pure VDPBF16PS (2.0 FMA/load!)
+//     + optional 8-NUMA staggered expert iteration (DS41_ZEN4_BULK_CPP=2)
+// ============================================================================
+namespace {
+
+template <int MT>
+__attribute__((noinline)) static void bulk_gu_preunpacked_1row_mt(
+    const uint16_t* __restrict__ wg_u16,
+    const uint16_t* __restrict__ wu_u16,
+    const uint16_t* __restrict__ x_bf16,
+    const uint16_t* __restrict__ toks,
+    uint32_t hidden,
+    uint32_t n_blocks,
+    uint16_t* __restrict__ tile_out,
+    uint32_t tile_w,
+    uint32_t col_rel,
+    uint32_t act_kind,
+    float act_limit,
+    float act_up_cap
+) {
+    const uint16_t* xs[MT];
+    #pragma GCC unroll 8
+    for (int t = 0; t < MT; ++t) {
+        xs[t] = x_bf16 + static_cast<size_t>(toks[t]) * hidden;
+    }
+    __m512 ag[MT];
+    __m512 au[MT];
+    #pragma GCC unroll 8
+    for (int t = 0; t < MT; ++t) {
+        ag[t] = _mm512_setzero_ps();
+        au[t] = _mm512_setzero_ps();
+    }
+    for (uint32_t b = 0; b < n_blocks; ++b) {
+        const size_t c = static_cast<size_t>(b) * 32u;
+        const __m512bh wg = (__m512bh)_mm512_load_si512(reinterpret_cast<const __m512i*>(wg_u16 + c));
+        const __m512bh wu = (__m512bh)_mm512_load_si512(reinterpret_cast<const __m512i*>(wu_u16 + c));
+        #pragma GCC unroll 8
+        for (int t = 0; t < MT; ++t) {
+            const __m512bh xb = (__m512bh)_mm512_loadu_si512(reinterpret_cast<const __m512i*>(xs[t] + c));
+            ag[t] = _mm512_dpbf16_ps(ag[t], wg, xb);
+            au[t] = _mm512_dpbf16_ps(au[t], wu, xb);
+        }
+    }
+    alignas(16) float g_tmp[8];
+    alignas(16) float u_tmp[8];
+    #pragma GCC unroll 8
+    for (int t = 0; t < MT; ++t) {
+        alignas(16) float v4[4];
+        _mm_store_ps(v4, hsum4_zmm(ag[t], au[t], _mm512_setzero_ps(), _mm512_setzero_ps()));
+        g_tmp[t] = v4[0];
+        u_tmp[t] = v4[1];
+    }
+    int t = 0;
+    for (; t + 4 <= MT; t += 4) {
+        __m128 out = apply_gated_act4(act_kind, act_limit, act_up_cap, _mm_load_ps(g_tmp + t), _mm_load_ps(u_tmp + t));
+        __m128bh bh = _mm_cvtneps_pbh(out);
+        alignas(16) uint16_t tmp[8];
+        std::memcpy(tmp, &bh, sizeof(tmp));
+        for (int j = 0; j < 4; ++j) tile_out[static_cast<size_t>(t + j) * tile_w + col_rel] = tmp[j];
+    }
+    for (; t < MT; ++t) {
+        __m128 out = apply_gated_act4(act_kind, act_limit, act_up_cap, _mm_set1_ps(g_tmp[t]), _mm_set1_ps(u_tmp[t]));
+        __m128bh bh = _mm_cvtneps_pbh(out);
+        __m128i bi;
+        std::memcpy(&bi, &bh, sizeof(bi));
+        tile_out[static_cast<size_t>(t) * tile_w + col_rel] = static_cast<uint16_t>(_mm_cvtsi128_si32(bi) & 0xFFFFu);
+    }
+}
+
+template <int MT>
+__attribute__((noinline)) static void bulk_gu_onthefly_2rows_mt(
+    const uint8_t* __restrict__ w0,
+    const uint8_t* __restrict__ w1,
+    const uint8_t* __restrict__ sg0,
+    const uint8_t* __restrict__ su0,
+    const uint8_t* __restrict__ sg1,
+    const uint8_t* __restrict__ su1,
+    const uint16_t* __restrict__ x_bf16,
+    const uint16_t* __restrict__ toks,
+    uint32_t hidden,
+    uint32_t n_blocks,
+    uint16_t* __restrict__ tile_out,
+    uint32_t tile_w,
+    uint32_t col_rel,
+    uint32_t act_kind,
+    float act_limit,
+    float act_up_cap
+) {
+    const __m512i shift64 = _mm512_load_si512(reinterpret_cast<const __m512i*>(g_vbmi_shift64));
+    const __m512i sel64 = _mm512_load_si512(reinterpret_cast<const __m512i*>(g_vbmi_sel64));
+    const __m512i mask1e = _mm512_set1_epi8(0x1E);
+    const uint16_t* xs[MT];
+    #pragma GCC unroll 4
+    for (int t = 0; t < MT; ++t) xs[t] = x_bf16 + static_cast<size_t>(toks[t]) * hidden;
+
+    __m512 ag0[MT], au0[MT], ag1[MT], au1[MT];
+    #pragma GCC unroll 4
+    for (int t = 0; t < MT; ++t) {
+        ag0[t] = _mm512_setzero_ps();
+        au0[t] = _mm512_setzero_ps();
+        ag1[t] = _mm512_setzero_ps();
+        au1[t] = _mm512_setzero_ps();
+    }
+    for (uint32_t b = 0; b < n_blocks; ++b) {
+        const size_t c = static_cast<size_t>(b) * 32u;
+        __m512bh xb[MT];
+        #pragma GCC unroll 4
+        for (int t = 0; t < MT; ++t) xb[t] = (__m512bh)_mm512_loadu_si512(reinterpret_cast<const __m512i*>(xs[t] + c));
+        const __m512bh wg0 = unpack_mxfp4_32_lut(w0 + c, sg0[b], shift64, sel64, mask1e);
+        const __m512bh wu0 = unpack_mxfp4_32_lut(w0 + c + 16, su0[b], shift64, sel64, mask1e);
+        #pragma GCC unroll 4
+        for (int t = 0; t < MT; ++t) {
+            ag0[t] = _mm512_dpbf16_ps(ag0[t], wg0, xb[t]);
+            au0[t] = _mm512_dpbf16_ps(au0[t], wu0, xb[t]);
+        }
+        const __m512bh wg1 = unpack_mxfp4_32_lut(w1 + c, sg1[b], shift64, sel64, mask1e);
+        const __m512bh wu1 = unpack_mxfp4_32_lut(w1 + c + 16, su1[b], shift64, sel64, mask1e);
+        #pragma GCC unroll 4
+        for (int t = 0; t < MT; ++t) {
+            ag1[t] = _mm512_dpbf16_ps(ag1[t], wg1, xb[t]);
+            au1[t] = _mm512_dpbf16_ps(au1[t], wu1, xb[t]);
+        }
+    }
+    #pragma GCC unroll 4
+    for (int t = 0; t < MT; ++t) {
+        __m128 gu = hsum4_zmm(ag0[t], ag1[t], au0[t], au1[t]);
+        __m128 out = apply_gated_act4(act_kind, act_limit, act_up_cap, gu, _mm_movehl_ps(gu, gu));
+        __m128bh bh = _mm_cvtneps_pbh(out);
+        __m128i bi;
+        std::memcpy(&bi, &bh, sizeof(bi));
+        uint32_t packed = static_cast<uint32_t>(_mm_cvtsi128_si32(bi));
+        std::memcpy(tile_out + static_cast<size_t>(t) * tile_w + col_rel, &packed, sizeof(packed));
+    }
+}
+
+template <int MT>
+__attribute__((noinline)) static void bulk_gu_onthefly_1row_mt(
+    const uint8_t* __restrict__ w0,
+    const uint8_t* __restrict__ sg0,
+    const uint8_t* __restrict__ su0,
+    const uint16_t* __restrict__ x_bf16,
+    const uint16_t* __restrict__ toks,
+    uint32_t hidden,
+    uint32_t n_blocks,
+    uint16_t* __restrict__ tile_out,
+    uint32_t tile_w,
+    uint32_t col_rel,
+    uint32_t act_kind,
+    float act_limit,
+    float act_up_cap
+) {
+    const __m512i shift64 = _mm512_load_si512(reinterpret_cast<const __m512i*>(g_vbmi_shift64));
+    const __m512i sel64 = _mm512_load_si512(reinterpret_cast<const __m512i*>(g_vbmi_sel64));
+    const __m512i mask1e = _mm512_set1_epi8(0x1E);
+    const uint16_t* xs[MT];
+    #pragma GCC unroll 8
+    for (int t = 0; t < MT; ++t) xs[t] = x_bf16 + static_cast<size_t>(toks[t]) * hidden;
+    __m512 ag[MT], au[MT];
+    #pragma GCC unroll 8
+    for (int t = 0; t < MT; ++t) {
+        ag[t] = _mm512_setzero_ps();
+        au[t] = _mm512_setzero_ps();
+    }
+    for (uint32_t b = 0; b < n_blocks; ++b) {
+        const size_t c = static_cast<size_t>(b) * 32u;
+        const __m512bh wg = unpack_mxfp4_32_lut(w0 + c, sg0[b], shift64, sel64, mask1e);
+        const __m512bh wu = unpack_mxfp4_32_lut(w0 + c + 16, su0[b], shift64, sel64, mask1e);
+        #pragma GCC unroll 8
+        for (int t = 0; t < MT; ++t) {
+            const __m512bh xb = (__m512bh)_mm512_loadu_si512(reinterpret_cast<const __m512i*>(xs[t] + c));
+            ag[t] = _mm512_dpbf16_ps(ag[t], wg, xb);
+            au[t] = _mm512_dpbf16_ps(au[t], wu, xb);
+        }
+    }
+    alignas(16) float g_tmp[8];
+    alignas(16) float u_tmp[8];
+    #pragma GCC unroll 8
+    for (int t = 0; t < MT; ++t) {
+        alignas(16) float v4[4];
+        _mm_store_ps(v4, hsum4_zmm(ag[t], au[t], _mm512_setzero_ps(), _mm512_setzero_ps()));
+        g_tmp[t] = v4[0];
+        u_tmp[t] = v4[1];
+    }
+    int t = 0;
+    for (; t + 4 <= MT; t += 4) {
+        __m128 out = apply_gated_act4(act_kind, act_limit, act_up_cap, _mm_load_ps(g_tmp + t), _mm_load_ps(u_tmp + t));
+        __m128bh bh = _mm_cvtneps_pbh(out);
+        alignas(16) uint16_t tmp[8];
+        std::memcpy(tmp, &bh, sizeof(tmp));
+        for (int j = 0; j < 4; ++j) tile_out[static_cast<size_t>(t + j) * tile_w + col_rel] = tmp[j];
+    }
+    for (; t < MT; ++t) {
+        __m128 out = apply_gated_act4(act_kind, act_limit, act_up_cap, _mm_set1_ps(g_tmp[t]), _mm_set1_ps(u_tmp[t]));
+        __m128bh bh = _mm_cvtneps_pbh(out);
+        __m128i bi;
+        std::memcpy(&bi, &bh, sizeof(bi));
+        tile_out[static_cast<size_t>(t) * tile_w + col_rel] = static_cast<uint16_t>(_mm_cvtsi128_si32(bi) & 0xFFFFu);
+    }
+}
+
+template <int MT>
+__attribute__((noinline)) static void bulk_dn_preunpacked_4rows_mt(
+    const uint16_t* __restrict__ wd0,
+    const uint16_t* __restrict__ wd1,
+    const uint16_t* __restrict__ wd2,
+    const uint16_t* __restrict__ wd3,
+    const uint16_t* __restrict__ mid_base,
+    uint32_t tok_off,
+    const uint16_t* __restrict__ compact_idx,
+    const float* __restrict__ weights,
+    uint32_t mid_stride,
+    uint32_t n_blocks,
+    float* __restrict__ acc_buf,
+    uint32_t width,
+    uint32_t col_rel
+) {
+    const uint16_t* mids[MT];
+    #pragma GCC unroll 4
+    for (int t = 0; t < MT; ++t) {
+        mids[t] = mid_base + static_cast<size_t>(tok_off + t) * mid_stride;
+    }
+    __m512 a0[MT], a1[MT], a2[MT], a3[MT];
+    #pragma GCC unroll 4
+    for (int t = 0; t < MT; ++t) {
+        a0[t] = _mm512_setzero_ps();
+        a1[t] = _mm512_setzero_ps();
+        a2[t] = _mm512_setzero_ps();
+        a3[t] = _mm512_setzero_ps();
+    }
+    for (uint32_t b = 0; b < n_blocks; ++b) {
+        const size_t c = static_cast<size_t>(b) * 32u;
+        __m512bh mb[MT];
+        #pragma GCC unroll 4
+        for (int t = 0; t < MT; ++t) {
+            mb[t] = (__m512bh)_mm512_loadu_si512(reinterpret_cast<const __m512i*>(mids[t] + c));
+        }
+        const __m512bh w0 = (__m512bh)_mm512_load_si512(reinterpret_cast<const __m512i*>(wd0 + c));
+        const __m512bh w1 = (__m512bh)_mm512_load_si512(reinterpret_cast<const __m512i*>(wd1 + c));
+        const __m512bh w2 = (__m512bh)_mm512_load_si512(reinterpret_cast<const __m512i*>(wd2 + c));
+        const __m512bh w3 = (__m512bh)_mm512_load_si512(reinterpret_cast<const __m512i*>(wd3 + c));
+        #pragma GCC unroll 4
+        for (int t = 0; t < MT; ++t) {
+            a0[t] = _mm512_dpbf16_ps(a0[t], w0, mb[t]);
+            a1[t] = _mm512_dpbf16_ps(a1[t], w1, mb[t]);
+            a2[t] = _mm512_dpbf16_ps(a2[t], w2, mb[t]);
+            a3[t] = _mm512_dpbf16_ps(a3[t], w3, mb[t]);
+        }
+    }
+    #pragma GCC unroll 4
+    for (int t = 0; t < MT; ++t) {
+        __m128 sums = hsum4_zmm(a0[t], a1[t], a2[t], a3[t]);
+        __m128 wt = _mm_set1_ps(weights[t]);
+        float* dst = acc_buf + static_cast<size_t>(compact_idx[t]) * width + col_rel;
+        _mm_storeu_ps(dst, _mm_fmadd_ps(sums, wt, _mm_loadu_ps(dst)));
+    }
+}
+
+template <int MT>
+__attribute__((noinline)) static void bulk_dn_onthefly_4rows_mt(
+    const uint8_t* __restrict__ w0,
+    const uint8_t* __restrict__ w1,
+    const uint8_t* __restrict__ w2,
+    const uint8_t* __restrict__ w3,
+    const uint8_t* __restrict__ sd0,
+    const uint8_t* __restrict__ sd1,
+    const uint8_t* __restrict__ sd2,
+    const uint8_t* __restrict__ sd3,
+    const uint16_t* __restrict__ mid_base,
+    uint32_t tok_off,
+    const uint16_t* __restrict__ compact_idx,
+    const float* __restrict__ weights,
+    uint32_t mid_stride,
+    uint32_t n_blocks,
+    float* __restrict__ acc_buf,
+    uint32_t width,
+    uint32_t col_rel
+) {
+    const __m512i shift64 = _mm512_load_si512(reinterpret_cast<const __m512i*>(g_vbmi_shift64));
+    const __m512i sel64 = _mm512_load_si512(reinterpret_cast<const __m512i*>(g_vbmi_sel64));
+    const __m512i mask1e = _mm512_set1_epi8(0x1E);
+    const uint16_t* mids[MT];
+    #pragma GCC unroll 4
+    for (int t = 0; t < MT; ++t) mids[t] = mid_base + static_cast<size_t>(tok_off + t) * mid_stride;
+    __m512 a0[MT], a1[MT], a2[MT], a3[MT];
+    #pragma GCC unroll 4
+    for (int t = 0; t < MT; ++t) {
+        a0[t] = _mm512_setzero_ps();
+        a1[t] = _mm512_setzero_ps();
+        a2[t] = _mm512_setzero_ps();
+        a3[t] = _mm512_setzero_ps();
+    }
+    for (uint32_t b = 0; b < n_blocks; ++b) {
+        const size_t c = static_cast<size_t>(b) * 32u;
+        const size_t wb = static_cast<size_t>(b) * 16u;
+        __m512bh mb[MT];
+        #pragma GCC unroll 4
+        for (int t = 0; t < MT; ++t) mb[t] = (__m512bh)_mm512_loadu_si512(reinterpret_cast<const __m512i*>(mids[t] + c));
+        const __m512bh dw0 = unpack_mxfp4_32_lut(w0 + wb, sd0[b], shift64, sel64, mask1e);
+        const __m512bh dw1 = unpack_mxfp4_32_lut(w1 + wb, sd1[b], shift64, sel64, mask1e);
+        const __m512bh dw2 = unpack_mxfp4_32_lut(w2 + wb, sd2[b], shift64, sel64, mask1e);
+        const __m512bh dw3 = unpack_mxfp4_32_lut(w3 + wb, sd3[b], shift64, sel64, mask1e);
+        #pragma GCC unroll 4
+        for (int t = 0; t < MT; ++t) {
+            a0[t] = _mm512_dpbf16_ps(a0[t], dw0, mb[t]);
+            a1[t] = _mm512_dpbf16_ps(a1[t], dw1, mb[t]);
+            a2[t] = _mm512_dpbf16_ps(a2[t], dw2, mb[t]);
+            a3[t] = _mm512_dpbf16_ps(a3[t], dw3, mb[t]);
+        }
+    }
+    #pragma GCC unroll 4
+    for (int t = 0; t < MT; ++t) {
+        __m128 sums = hsum4_zmm(a0[t], a1[t], a2[t], a3[t]);
+        __m128 wt = _mm_set1_ps(weights[t]);
+        float* dst = acc_buf + static_cast<size_t>(compact_idx[t]) * width + col_rel;
+        _mm_storeu_ps(dst, _mm_fmadd_ps(sums, wt, _mm_loadu_ps(dst)));
+    }
+}
+
+template <int MT>
+__attribute__((noinline)) static void bulk_dn_onthefly_2rows_mt(
+    const uint8_t* __restrict__ w0,
+    const uint8_t* __restrict__ w1,
+    const uint8_t* __restrict__ sd0,
+    const uint8_t* __restrict__ sd1,
+    const uint16_t* __restrict__ mid_base,
+    uint32_t tok_off,
+    const uint16_t* __restrict__ compact_idx,
+    const float* __restrict__ weights,
+    uint32_t mid_stride,
+    uint32_t n_blocks,
+    float* __restrict__ acc_buf,
+    uint32_t width,
+    uint32_t col_rel
+) {
+    const __m512i shift64 = _mm512_load_si512(reinterpret_cast<const __m512i*>(g_vbmi_shift64));
+    const __m512i sel64 = _mm512_load_si512(reinterpret_cast<const __m512i*>(g_vbmi_sel64));
+    const __m512i mask1e = _mm512_set1_epi8(0x1E);
+    const uint16_t* mids[MT];
+    #pragma GCC unroll 8
+    for (int t = 0; t < MT; ++t) mids[t] = mid_base + static_cast<size_t>(tok_off + t) * mid_stride;
+    __m512 a0[MT], a1[MT];
+    #pragma GCC unroll 8
+    for (int t = 0; t < MT; ++t) {
+        a0[t] = _mm512_setzero_ps();
+        a1[t] = _mm512_setzero_ps();
+    }
+    for (uint32_t b = 0; b < n_blocks; ++b) {
+        const size_t c = static_cast<size_t>(b) * 32u;
+        const size_t wb = static_cast<size_t>(b) * 16u;
+        const __m512bh dw0 = unpack_mxfp4_32_lut(w0 + wb, sd0[b], shift64, sel64, mask1e);
+        const __m512bh dw1 = unpack_mxfp4_32_lut(w1 + wb, sd1[b], shift64, sel64, mask1e);
+        #pragma GCC unroll 8
+        for (int t = 0; t < MT; ++t) {
+            const __m512bh mb = (__m512bh)_mm512_loadu_si512(reinterpret_cast<const __m512i*>(mids[t] + c));
+            a0[t] = _mm512_dpbf16_ps(a0[t], dw0, mb);
+            a1[t] = _mm512_dpbf16_ps(a1[t], dw1, mb);
+        }
+    }
+    #pragma GCC unroll 8
+    for (int t = 0; t < MT; ++t) {
+        alignas(16) float dv[4];
+        _mm_store_ps(dv, hsum4_zmm(a0[t], a1[t], _mm512_setzero_ps(), _mm512_setzero_ps()));
+        float wt = weights[t];
+        float* dst = acc_buf + static_cast<size_t>(compact_idx[t]) * width + col_rel;
+        dst[0] = std::fmaf(dv[0], wt, dst[0]);
+        dst[1] = std::fmaf(dv[1], wt, dst[1]);
+    }
+}
+
+} // namespace
+
+extern "C" {
+
+void ds41_zen4_bulk_gu_rows(
+    const uint8_t*  gu_base,
+    const uint8_t*  esc_static,
+    uint64_t        esc_static_len,
+    const uint8_t*  esc_dyn,
+    uint64_t        esc_dyn_len,
+    const uint16_t* x_bf16,
+    const uint16_t* toks_u16,
+    uint16_t*       mid_bf16_base,
+    uint32_t        mid_stride,
+    uint32_t        m_tot,
+    uint32_t        hidden,
+    uint32_t        r0,
+    uint32_t        r1,
+    uint32_t        act_kind,
+    float           act_limit,
+    float           act_up_cap,
+    uint32_t        scale_2b
+) {
+    if (m_tot == 0u || r0 >= r1) return;
+    init_ds41_tables();
+
+    const uint32_t n_blocks = hidden / 32u;
+    const size_t s2b_vec_b = scale_2b ? s2b_scale_vec_bytes(n_blocks) : n_blocks;
+    const size_t gu_hdr_b = scale_2b ? s2b_gu_scale_header_bytes(hidden) : (2u * n_blocks);
+    const size_t row_bytes = gu_hdr_b + hidden;
+    const __m512i shift64 = _mm512_load_si512(reinterpret_cast<const __m512i*>(g_vbmi_shift64));
+    const __m512i sel64 = _mm512_load_si512(reinterpret_cast<const __m512i*>(g_vbmi_sel64));
+    const __m512i mask1e = _mm512_set1_epi8(0x1E);
+
+    constexpr uint32_t kMaxPreH = 5120u;
+    alignas(64) uint8_t sg_buf[32][kMaxScaleBlocks];
+    alignas(64) uint8_t su_buf[32][kMaxScaleBlocks];
+    alignas(64) uint16_t wg_u16[kMaxPreH];
+    alignas(64) uint16_t wu_u16[kMaxPreH];
+
+    for (uint32_t rb = r0; rb < r1; rb += 32u) {
+        const uint32_t re = std::min<uint32_t>(rb + 32u, r1);
+        const uint32_t rw = re - rb;
+        const uint32_t col_off = rb - r0;
+        const uint8_t* sg_p[32];
+        const uint8_t* su_p[32];
+        const uint8_t* w_p[32];
+
+        for (uint32_t k = 0; k < rw; ++k) {
+            const uint8_t* rp = gu_base + static_cast<size_t>(rb + k) * row_bytes;
+            if (scale_2b) {
+                decode_s2b_vec_avx512(rp, n_blocks, esc_static, esc_static_len, esc_dyn, esc_dyn_len, sg_buf[k]);
+                decode_s2b_vec_avx512(rp + s2b_vec_b, n_blocks, esc_static, esc_static_len, esc_dyn, esc_dyn_len, su_buf[k]);
+                sg_p[k] = sg_buf[k];
+                su_p[k] = su_buf[k];
+            } else {
+                sg_p[k] = rp;
+                su_p[k] = rp + n_blocks;
+            }
+            w_p[k] = rp + gu_hdr_b;
+        }
+
+        if (m_tot > 4u && m_tot <= 128u && hidden <= kMaxPreH) {
+            alignas(64) uint16_t tile_out[128 * 32];
+            for (uint32_t k = 0; k < rw; ++k) {
+                const uint8_t* wp = w_p[k];
+                const uint8_t* sg = sg_p[k];
+                const uint8_t* su = su_p[k];
+                for (uint32_t b = 0; b < n_blocks; ++b) {
+                    const size_t c = static_cast<size_t>(b) * 32u;
+                    const __m512bh wg = unpack_mxfp4_32_lut(wp + c, sg[b], shift64, sel64, mask1e);
+                    const __m512bh wu = unpack_mxfp4_32_lut(wp + c + 16u, su[b], shift64, sel64, mask1e);
+                    _mm512_store_si512(reinterpret_cast<__m512i*>(wg_u16 + c), reinterpret_cast<__m512i>(wg));
+                    _mm512_store_si512(reinterpret_cast<__m512i*>(wu_u16 + c), reinterpret_cast<__m512i>(wu));
+                }
+                uint32_t m0 = 0;
+                while (m0 < m_tot) {
+                    const uint32_t mt = std::min<uint32_t>(m_tot - m0, 8u);
+                    uint16_t* outp = tile_out + static_cast<size_t>(m0) * 32u;
+                    const uint16_t* tp = toks_u16 + m0;
+                    switch (mt) {
+                        case 8: bulk_gu_preunpacked_1row_mt<8>(wg_u16, wu_u16, x_bf16, tp, hidden, n_blocks, outp, 32u, k, act_kind, act_limit, act_up_cap); break;
+                        case 7: bulk_gu_preunpacked_1row_mt<7>(wg_u16, wu_u16, x_bf16, tp, hidden, n_blocks, outp, 32u, k, act_kind, act_limit, act_up_cap); break;
+                        case 6: bulk_gu_preunpacked_1row_mt<6>(wg_u16, wu_u16, x_bf16, tp, hidden, n_blocks, outp, 32u, k, act_kind, act_limit, act_up_cap); break;
+                        case 5: bulk_gu_preunpacked_1row_mt<5>(wg_u16, wu_u16, x_bf16, tp, hidden, n_blocks, outp, 32u, k, act_kind, act_limit, act_up_cap); break;
+                        case 4: bulk_gu_preunpacked_1row_mt<4>(wg_u16, wu_u16, x_bf16, tp, hidden, n_blocks, outp, 32u, k, act_kind, act_limit, act_up_cap); break;
+                        case 3: bulk_gu_preunpacked_1row_mt<3>(wg_u16, wu_u16, x_bf16, tp, hidden, n_blocks, outp, 32u, k, act_kind, act_limit, act_up_cap); break;
+                        case 2: bulk_gu_preunpacked_1row_mt<2>(wg_u16, wu_u16, x_bf16, tp, hidden, n_blocks, outp, 32u, k, act_kind, act_limit, act_up_cap); break;
+                        default: bulk_gu_preunpacked_1row_mt<1>(wg_u16, wu_u16, x_bf16, tp, hidden, n_blocks, outp, 32u, k, act_kind, act_limit, act_up_cap); break;
+                    }
+                    m0 += mt;
+                }
+            }
+            for (uint32_t t = 0; t < m_tot; ++t) {
+                uint16_t* dst = mid_bf16_base + static_cast<size_t>(t) * mid_stride + col_off;
+                const uint16_t* src = tile_out + static_cast<size_t>(t) * 32u;
+                if (rw == 32u) {
+                    _mm512_storeu_si512(reinterpret_cast<__m512i*>(dst), _mm512_load_si512(reinterpret_cast<const __m512i*>(src)));
+                } else {
+                    std::memcpy(dst, src, static_cast<size_t>(rw) * sizeof(uint16_t));
+                }
+            }
+        } else {
+            alignas(64) uint16_t tile_out[8 * 32];
+            uint32_t m0 = 0;
+            while (m0 < m_tot) {
+                const uint32_t mt = std::min<uint32_t>(m_tot - m0, 8u);
+                const uint16_t* tp = toks_u16 + m0;
+                if (mt <= 4u) {
+                    uint32_t k = 0;
+                    for (; k + 2u <= rw; k += 2u) {
+                        switch (mt) {
+                            case 4: bulk_gu_onthefly_2rows_mt<4>(w_p[k], w_p[k + 1], sg_p[k], su_p[k], sg_p[k + 1], su_p[k + 1], x_bf16, tp, hidden, n_blocks, tile_out, 32u, k, act_kind, act_limit, act_up_cap); break;
+                            case 3: bulk_gu_onthefly_2rows_mt<3>(w_p[k], w_p[k + 1], sg_p[k], su_p[k], sg_p[k + 1], su_p[k + 1], x_bf16, tp, hidden, n_blocks, tile_out, 32u, k, act_kind, act_limit, act_up_cap); break;
+                            case 2: bulk_gu_onthefly_2rows_mt<2>(w_p[k], w_p[k + 1], sg_p[k], su_p[k], sg_p[k + 1], su_p[k + 1], x_bf16, tp, hidden, n_blocks, tile_out, 32u, k, act_kind, act_limit, act_up_cap); break;
+                            default: bulk_gu_onthefly_2rows_mt<1>(w_p[k], w_p[k + 1], sg_p[k], su_p[k], sg_p[k + 1], su_p[k + 1], x_bf16, tp, hidden, n_blocks, tile_out, 32u, k, act_kind, act_limit, act_up_cap); break;
+                        }
+                    }
+                    for (; k < rw; ++k) {
+                        switch (mt) {
+                            case 4: bulk_gu_onthefly_1row_mt<4>(w_p[k], sg_p[k], su_p[k], x_bf16, tp, hidden, n_blocks, tile_out, 32u, k, act_kind, act_limit, act_up_cap); break;
+                            case 3: bulk_gu_onthefly_1row_mt<3>(w_p[k], sg_p[k], su_p[k], x_bf16, tp, hidden, n_blocks, tile_out, 32u, k, act_kind, act_limit, act_up_cap); break;
+                            case 2: bulk_gu_onthefly_1row_mt<2>(w_p[k], sg_p[k], su_p[k], x_bf16, tp, hidden, n_blocks, tile_out, 32u, k, act_kind, act_limit, act_up_cap); break;
+                            default: bulk_gu_onthefly_1row_mt<1>(w_p[k], sg_p[k], su_p[k], x_bf16, tp, hidden, n_blocks, tile_out, 32u, k, act_kind, act_limit, act_up_cap); break;
+                        }
+                    }
+                } else {
+                    for (uint32_t k = 0; k < rw; ++k) {
+                        switch (mt) {
+                            case 8: bulk_gu_onthefly_1row_mt<8>(w_p[k], sg_p[k], su_p[k], x_bf16, tp, hidden, n_blocks, tile_out, 32u, k, act_kind, act_limit, act_up_cap); break;
+                            case 7: bulk_gu_onthefly_1row_mt<7>(w_p[k], sg_p[k], su_p[k], x_bf16, tp, hidden, n_blocks, tile_out, 32u, k, act_kind, act_limit, act_up_cap); break;
+                            case 6: bulk_gu_onthefly_1row_mt<6>(w_p[k], sg_p[k], su_p[k], x_bf16, tp, hidden, n_blocks, tile_out, 32u, k, act_kind, act_limit, act_up_cap); break;
+                            default: bulk_gu_onthefly_1row_mt<5>(w_p[k], sg_p[k], su_p[k], x_bf16, tp, hidden, n_blocks, tile_out, 32u, k, act_kind, act_limit, act_up_cap); break;
+                        }
+                    }
+                }
+                for (uint32_t t = 0; t < mt; ++t) {
+                    uint16_t* dst = mid_bf16_base + static_cast<size_t>(m0 + t) * mid_stride + col_off;
+                    const uint16_t* src = tile_out + static_cast<size_t>(t) * 32u;
+                    if (rw == 32u) {
+                        _mm512_storeu_si512(reinterpret_cast<__m512i*>(dst), _mm512_load_si512(reinterpret_cast<const __m512i*>(src)));
+                    } else {
+                        std::memcpy(dst, src, static_cast<size_t>(rw) * sizeof(uint16_t));
+                    }
+                }
+                m0 += mt;
+            }
+        }
+    }
+}
+
+void ds41_zen4_bulk_dn_strip(
+    const uint8_t* const* dn_ptrs,
+    const ds41_zen4_bulk_expert_t* exps,
+    uint32_t        n_exp,
+    uint32_t        start_exp,
+    const uint8_t*  esc_static,
+    uint64_t        esc_static_len,
+    const uint8_t*  esc_dyn,
+    uint64_t        esc_dyn_len,
+    const uint16_t* mid_base,
+    uint32_t        mid_stride,
+    const uint16_t* compact_idx,
+    const float*    weights,
+    float*          acc_buf,
+    uint32_t        n_touched,
+    uint32_t        inter,
+    uint32_t        r0,
+    uint32_t        r1,
+    uint32_t        scale_2b,
+    const uint16_t* unique_toks,
+    const uint16_t* tok_to_compact,
+    uint16_t*       out_bf16,
+    uint32_t        n_tok,
+    uint32_t        hidden,
+    uint32_t        out_col,
+    uint32_t        no_hot_read
+) {
+    if (r0 >= r1) return;
+    init_ds41_tables();
+
+    const uint32_t width = r1 - r0;
+    const uint32_t n_blocks = inter / 32u;
+    const size_t dn_hdr_b = scale_2b ? s2b_dn_scale_header_bytes(inter) : n_blocks;
+    const size_t row_bytes = dn_hdr_b + (inter / 2u);
+    const __m512i shift64 = _mm512_load_si512(reinterpret_cast<const __m512i*>(g_vbmi_shift64));
+    const __m512i sel64 = _mm512_load_si512(reinterpret_cast<const __m512i*>(g_vbmi_sel64));
+    const __m512i mask1e = _mm512_set1_epi8(0x1E);
+
+    // Zero acc_buf [n_touched * width]
+    {
+        const size_t total_f = static_cast<size_t>(n_touched) * width;
+        const __m512 z0 = _mm512_setzero_ps();
+        size_t i = 0;
+        for (; i + 16u <= total_f; i += 16u) _mm512_storeu_ps(acc_buf + i, z0);
+        for (; i < total_f; ++i) acc_buf[i] = 0.0f;
+    }
+
+    constexpr uint32_t kMaxPreI = 2304u;
+    alignas(64) uint8_t sd_buf[128][kMaxScaleBlocks];
+    alignas(64) uint16_t wd_u16[4][kMaxPreI];
+
+    const uint32_t shift_e = (n_exp > 0u) ? (start_exp % n_exp) : 0u;
+    for (uint32_t step = 0; step < n_exp; ++step) {
+        const uint32_t e = (step + shift_e < n_exp) ? (step + shift_e) : (step + shift_e - n_exp);
+        const ds41_zen4_bulk_expert_t be = exps[e];
+        const uint32_t m_tot = be.m;
+        const uint32_t tok_off = be.tok_off;
+        if (m_tot == 0u) continue;
+        const uint8_t* dn_base = dn_ptrs[e];
+
+        // Process strip in <=128-row blocks (normal strip width is 44..48 rows, always 1 iteration!)
+        for (uint32_t sub = 0; sub < width; sub += 128u) {
+            const uint32_t sw = std::min<uint32_t>(width - sub, 128u);
+            const uint8_t* sd_p[128];
+            const uint8_t* w_p[128];
+            for (uint32_t k = 0; k < sw; ++k) {
+                const uint8_t* rp = dn_base + static_cast<size_t>(r0 + sub + k) * row_bytes;
+                if (scale_2b) {
+                    decode_s2b_vec_avx512(rp, n_blocks, esc_static, esc_static_len, esc_dyn, esc_dyn_len, sd_buf[k]);
+                    sd_p[k] = sd_buf[k];
+                } else {
+                    sd_p[k] = rp;
+                }
+                w_p[k] = rp + dn_hdr_b;
+            }
+
+            uint32_t k = 0;
+            if (m_tot > 4u && inter <= kMaxPreI) {
+                // 4-row pre-unpacked L1D path (18 KiB in L1D, 2.0 FMA/load, zero per-MT LUT unpack!)
+                for (; k + 4u <= sw; k += 4u) {
+                    for (int r = 0; r < 4; ++r) {
+                        const uint8_t* wp = w_p[k + r];
+                        const uint8_t* sd = sd_p[k + r];
+                        for (uint32_t b = 0; b < n_blocks; ++b) {
+                            const __m512bh wd = unpack_mxfp4_32_lut(wp + static_cast<size_t>(b) * 16u, sd[b], shift64, sel64, mask1e);
+                            _mm512_store_si512(reinterpret_cast<__m512i*>(wd_u16[r] + static_cast<size_t>(b) * 32u), reinterpret_cast<__m512i>(wd));
+                        }
+                    }
+                    uint32_t m0 = 0;
+                    while (m0 < m_tot) {
+                        const uint32_t mt = std::min<uint32_t>(m_tot - m0, 4u);
+                        const uint16_t* cp = compact_idx + tok_off + m0;
+                        const float* wp = weights + tok_off + m0;
+                        switch (mt) {
+                            case 4: bulk_dn_preunpacked_4rows_mt<4>(wd_u16[0], wd_u16[1], wd_u16[2], wd_u16[3], mid_base, tok_off + m0, cp, wp, mid_stride, n_blocks, acc_buf, width, sub + k); break;
+                            case 3: bulk_dn_preunpacked_4rows_mt<3>(wd_u16[0], wd_u16[1], wd_u16[2], wd_u16[3], mid_base, tok_off + m0, cp, wp, mid_stride, n_blocks, acc_buf, width, sub + k); break;
+                            case 2: bulk_dn_preunpacked_4rows_mt<2>(wd_u16[0], wd_u16[1], wd_u16[2], wd_u16[3], mid_base, tok_off + m0, cp, wp, mid_stride, n_blocks, acc_buf, width, sub + k); break;
+                            default: bulk_dn_preunpacked_4rows_mt<1>(wd_u16[0], wd_u16[1], wd_u16[2], wd_u16[3], mid_base, tok_off + m0, cp, wp, mid_stride, n_blocks, acc_buf, width, sub + k); break;
+                        }
+                        m0 += mt;
+                    }
+                }
+            } else {
+                for (; k + 4u <= sw; k += 4u) {
+                    uint32_t m0 = 0;
+                    while (m0 < m_tot) {
+                        const uint32_t mt = std::min<uint32_t>(m_tot - m0, 4u);
+                        const uint16_t* cp = compact_idx + tok_off + m0;
+                        const float* wp = weights + tok_off + m0;
+                        switch (mt) {
+                            case 4: bulk_dn_onthefly_4rows_mt<4>(w_p[k], w_p[k + 1], w_p[k + 2], w_p[k + 3], sd_p[k], sd_p[k + 1], sd_p[k + 2], sd_p[k + 3], mid_base, tok_off + m0, cp, wp, mid_stride, n_blocks, acc_buf, width, sub + k); break;
+                            case 3: bulk_dn_onthefly_4rows_mt<3>(w_p[k], w_p[k + 1], w_p[k + 2], w_p[k + 3], sd_p[k], sd_p[k + 1], sd_p[k + 2], sd_p[k + 3], mid_base, tok_off + m0, cp, wp, mid_stride, n_blocks, acc_buf, width, sub + k); break;
+                            case 2: bulk_dn_onthefly_4rows_mt<2>(w_p[k], w_p[k + 1], w_p[k + 2], w_p[k + 3], sd_p[k], sd_p[k + 1], sd_p[k + 2], sd_p[k + 3], mid_base, tok_off + m0, cp, wp, mid_stride, n_blocks, acc_buf, width, sub + k); break;
+                            default: bulk_dn_onthefly_4rows_mt<1>(w_p[k], w_p[k + 1], w_p[k + 2], w_p[k + 3], sd_p[k], sd_p[k + 1], sd_p[k + 2], sd_p[k + 3], mid_base, tok_off + m0, cp, wp, mid_stride, n_blocks, acc_buf, width, sub + k); break;
+                        }
+                        m0 += mt;
+                    }
+                }
+            }
+            for (; k + 2u <= sw; k += 2u) {
+                uint32_t m0 = 0;
+                while (m0 < m_tot) {
+                    const uint32_t mt = std::min<uint32_t>(m_tot - m0, 8u);
+                    const uint16_t* cp = compact_idx + tok_off + m0;
+                    const float* wp = weights + tok_off + m0;
+                    switch (mt) {
+                        case 8: bulk_dn_onthefly_2rows_mt<8>(w_p[k], w_p[k + 1], sd_p[k], sd_p[k + 1], mid_base, tok_off + m0, cp, wp, mid_stride, n_blocks, acc_buf, width, sub + k); break;
+                        case 7: bulk_dn_onthefly_2rows_mt<7>(w_p[k], w_p[k + 1], sd_p[k], sd_p[k + 1], mid_base, tok_off + m0, cp, wp, mid_stride, n_blocks, acc_buf, width, sub + k); break;
+                        case 6: bulk_dn_onthefly_2rows_mt<6>(w_p[k], w_p[k + 1], sd_p[k], sd_p[k + 1], mid_base, tok_off + m0, cp, wp, mid_stride, n_blocks, acc_buf, width, sub + k); break;
+                        case 5: bulk_dn_onthefly_2rows_mt<5>(w_p[k], w_p[k + 1], sd_p[k], sd_p[k + 1], mid_base, tok_off + m0, cp, wp, mid_stride, n_blocks, acc_buf, width, sub + k); break;
+                        case 4: bulk_dn_onthefly_2rows_mt<4>(w_p[k], w_p[k + 1], sd_p[k], sd_p[k + 1], mid_base, tok_off + m0, cp, wp, mid_stride, n_blocks, acc_buf, width, sub + k); break;
+                        case 3: bulk_dn_onthefly_2rows_mt<3>(w_p[k], w_p[k + 1], sd_p[k], sd_p[k + 1], mid_base, tok_off + m0, cp, wp, mid_stride, n_blocks, acc_buf, width, sub + k); break;
+                        case 2: bulk_dn_onthefly_2rows_mt<2>(w_p[k], w_p[k + 1], sd_p[k], sd_p[k + 1], mid_base, tok_off + m0, cp, wp, mid_stride, n_blocks, acc_buf, width, sub + k); break;
+                        default: bulk_dn_onthefly_2rows_mt<1>(w_p[k], w_p[k + 1], sd_p[k], sd_p[k + 1], mid_base, tok_off + m0, cp, wp, mid_stride, n_blocks, acc_buf, width, sub + k); break;
+                    }
+                    m0 += mt;
+                }
+            }
+        }
+    }
+
+    // Vectorized BF16 epilogue (zero-write or fused hot+cold FP32 add -> RNE BF16)
+    if (no_hot_read) {
+        const __m256i z256 = _mm256_setzero_si256();
+        for (uint32_t t = 0; t < n_tok; ++t) {
+            uint16_t* dst = out_bf16 + static_cast<size_t>(t) * hidden + out_col;
+            const uint16_t ct = tok_to_compact[t];
+            if (ct == 0xFFFFu) {
+                uint32_t c = 0;
+                for (; c + 16u <= width; c += 16u) _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + c), z256);
+                for (; c < width; ++c) dst[c] = 0u;
+            } else {
+                pack_f32_to_bf16_avx512(acc_buf + static_cast<size_t>(ct) * width, dst, width);
+            }
+        }
+    } else {
+        for (uint32_t ct = 0; ct < n_touched; ++ct) {
+            const uint32_t t = unique_toks[ct];
+            uint16_t* dst = out_bf16 + static_cast<size_t>(t) * hidden + out_col;
+            const float* src = acc_buf + static_cast<size_t>(ct) * width;
+            uint32_t c = 0;
+            for (; c + 16u <= width; c += 16u) {
+                __m256i hot16 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + c));
+                __m512 hot_f32 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(hot16), 16));
+                __m512 cold_f32 = _mm512_loadu_ps(src + c);
+                __m256bh sum_bh = _mm512_cvtneps_pbh(_mm512_add_ps(hot_f32, cold_f32));
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + c), reinterpret_cast<__m256i>(sum_bh));
+            }
+            for (; c < width; ++c) {
+                dst[c] = f32_to_bf16_rne(bf16_to_f32(dst[c]) + src[c]);
+            }
+        }
+    }
 }
 
 } // extern "C"

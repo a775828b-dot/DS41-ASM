@@ -1307,10 +1307,13 @@ pub fn spawn_sam_worker(
     std::thread::Builder::new()
         .name("xflare-sam".into())
         .spawn(move || {
-            // Strictly enforce idle non-compute I/O SMT core affinity ([70,71,78,79,...,126,127])
+            // Dynamically pin to trailing idle non-compute I/O SMT core (128T -> 126, 384T -> 382)
+            let nprocs = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(2) as usize;
+            let fallback_cpu = nprocs.saturating_sub(2);
             let safe_cpu = match pin_cpu {
-                Some(c) if c >= 64 && (c % 8 == 6 || c % 8 == 7) => c,
-                _ => 126usize,
+                Some(c) if nprocs == 128 && c >= 64 && (c % 8 == 6 || c % 8 == 7) => c,
+                Some(c) if nprocs != 128 && c < nprocs => c,
+                _ => fallback_cpu,
             };
             crate::pin_current_thread(safe_cpu);
 

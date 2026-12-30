@@ -436,6 +436,17 @@ fn open_impl(cfg: &Ds41RtConfig) -> Result<Box<Ds41RtHandle>, String> {
         load_options.prefix_cache.memory_bytes =
             Some((host_kv_gib * (1u64 << 30) as f64) as u64);
     }
+    if let Ok(dt) = std::env::var("DS41_MTP_DRAFT_TOKENS") {
+        if let Ok(v) = dt.trim().parse::<usize>() {
+            load_options.mtp_draft_tokens = Some(v);
+        }
+    }
+    if let Ok(tb) = std::env::var("DS41_MTP_TOKEN_BUDGET") {
+        if let Ok(v) = tb.trim().parse::<usize>() {
+            load_options.mtp_verification_token_budget = Some(v);
+            eprintln!("[ds41-rt-backend] Set MTP verification token budget: {}", v);
+        }
+    }
 
     let progress = StartupProgress::stderr();
     let owner = unsafe { NativeModel::load(authorized, &[0i32], &load_options, &progress) }
@@ -514,10 +525,45 @@ fn open_impl(cfg: &Ds41RtConfig) -> Result<Box<Ds41RtHandle>, String> {
                 }
             }
         }
+        if let Ok(spec) = std::env::var("M03_FORCE_EXACT_PACKED") {
+            let parts: Vec<&str> = spec.trim().split(':').collect();
+            if parts.len() == 2 {
+                if let (Ok(tb), Ok(tm)) = (parts[0].parse::<usize>(), parts[1].parse::<usize>()) {
+                    for g in &mut manifest.graphs {
+                        let is_sp = g.name.starts_with("speculative") || g.name.starts_with("packed-speculative");
+                        if is_sp && g.batch_capacity == tb {
+                            let p = g.packed_tokens().max(1);
+                            if p == tm && ((tm == tb && g.draft_tokens == 0) || (tm > tb && g.draft_tokens > 0)) {
+                                g.estimated_duration_ns = 15_000_000;
+                            } else {
+                                g.estimated_duration_ns = 10_000_000_000;
+                            }
+                        }
+                    }
+                    eprintln!("[ds41-rt-backend] Forced exact packed graph b={} M={}", tb, tm);
+                }
+            }
+        }
     }
 
     let mut config = owner.server_config().clone();
     config["served_names"] = json!([served_model]);
+    if let Ok(pol) = std::env::var("DS41_SCHEDULER_POLICY") {
+        let p = pol.trim();
+        if !p.is_empty() {
+            config["scheduler_policy"] = json!(p);
+        }
+    }
+    if let Ok(fw) = std::env::var("DS41_SPEC_FIXED_WIDTH") {
+        if let Ok(w) = fw.trim().parse::<usize>() {
+            config["speculative_fixed_width"] = json!(w);
+        }
+    }
+    if let Ok(aa) = std::env::var("DS41_ADAPTIVE_ALPHA") {
+        if let Ok(a) = aa.trim().parse::<f64>() {
+            config["mtp_adaptive_verification_alpha"] = json!(a);
+        }
+    }
     let bootstrap = Bootstrap::load(&config.to_string(), &manifest)
         .map_err(|e| format!("Bootstrap::load failed: {e}"))?;
 
@@ -654,7 +700,17 @@ fn adjust_interior_boundaries(
     final_len: usize,
     has_bos_chat: bool,
 ) -> Vec<usize> {
-    let ds41_tail_guard = final_len.saturating_sub(8);
+    static TAIL_GUARD_EN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let tail_guard_en = *TAIL_GUARD_EN.get_or_init(|| {
+        std::env::var("DS41_TAIL_GUARD")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true)
+    });
+    let ds41_tail_guard = if tail_guard_en {
+        final_len.saturating_sub(8)
+    } else {
+        final_len
+    };
     let mut out: Vec<usize> = Vec::with_capacity(raw.len() + 1);
     if has_bos_chat && 1 < ds41_tail_guard {
         out.push(1);

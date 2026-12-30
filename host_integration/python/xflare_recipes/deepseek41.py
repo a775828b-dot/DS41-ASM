@@ -825,19 +825,25 @@ class DS41FusedDraftRouter:
 
     def __init__(self, inner: Any, router_w: torch.Tensor, router_bias_f32: torch.Tensor | None,
                  logits_ws: torch.Tensor, routed_scaling_factor: float = 1.5,
-                 arrive_counter: torch.Tensor | None = None) -> None:
+                 arrive_counter: torch.Tensor | None = None,
+                 orig_rproj: Any = None) -> None:
         self._inner = inner
         self._router_w = router_w
         self._router_bias_f32 = router_bias_f32
         self._logits_ws = logits_ws
         self._routed_scaling_factor = float(routed_scaling_factor)
         self._arrive_counter = arrive_counter
+        self._orig_rproj = orig_rproj
 
     def __call__(self, normalized: torch.Tensor, *, image_mask: Any = None, num_valid_tokens: Any = None) -> Any:
         from hyperflare_recipes.components.moe import RouterScratch
         T = int(normalized.shape[0])
         if T > 16 or image_mask is not None:
-            logits = torch.nn.functional.linear(normalized, self._router_w)
+            orig_rproj = getattr(self, "_orig_rproj", None)
+            if orig_rproj is not None:
+                logits = orig_rproj(normalized)
+            else:
+                logits = torch.nn.functional.linear(normalized.float(), self._router_w.float())
             return self._inner(logits, image_mask=image_mask, num_valid_tokens=num_valid_tokens)
         dev = normalized.device
         selected_logits = torch.empty((T, 3), dtype=torch.float32, device=dev)
@@ -1758,6 +1764,12 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
                             and rw_ok
                         ):
                             # Raw dot pre-attention score (router_bias=None) proven +28% higher L3 prestash recall!
+                            # M6: Single-launch 384-CTA w_buf[5] GPU-scoped acquire/release fused Pre-Gate!
+                            _pregate_ctr = (
+                                rt.ds41_pregate_arrive
+                                if os.environ.get("DS41_ASM_FUSED_PREGATE", "1") != "0"
+                                else None
+                            )
                             layer.attention = DS41MhcPregatingAttention(
                                 attn,
                                 rw,
@@ -1768,7 +1780,7 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
                                 exp.mailbox_view,
                                 int(exp.layer),
                                 use_side_stream=use_pregate_ss,
-                                arrive_counter=None,  # M3.1: fast 384-CTA 2-launch (-1.35 ms/step)
+                                arrive_counter=_pregate_ctr,
                             )
                             hooked += 1
                         rtr = getattr(layer, "router", None)
@@ -1792,13 +1804,18 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
                                         record_numeric_tensor(rbias_f32)
                                         _ds41_rbias_cache[bk] = rbias_f32
                             layer.router_projection = DS41RouterProjectionPassThrough(rproj)
+                            _router_ctr = (
+                                rt.ds41_router_arrive
+                                if os.environ.get("DS41_ASM_FUSED_ROUTER_1LAUNCH", "0") != "0"
+                                else None
+                            )
                             layer.router = DS41FusedRouter(
                                 rtr,
                                 rw,
                                 rbias_f32,
                                 rt.ds41_router_logits_ws,
                                 routed_scaling_factor=1.5,
-                                arrive_counter=None,  # M3.1: fast 384-CTA 2-launch (-0.27 ms/step)
+                                arrive_counter=_router_ctr,
                             )
                             fused_router += 1
                         sh = getattr(layer, "shared", None)
@@ -1873,7 +1890,8 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
                             dlayer.router_projection = DS41RouterProjectionPassThrough(rproj)
                             dlayer.router = DS41FusedDraftRouter(
                                 rtr, rw, rbias_f32, hybrid_rt.ds41_router_logits_ws,
-                                routed_scaling_factor=rsf, arrive_counter=None)
+                                routed_scaling_factor=rsf, arrive_counter=None,
+                                orig_rproj=rproj)
                             hooked_dr += 1
                     if hooked_dr > 0 and progress is not None:
                         progress(f"[ds41-asm-m4a] Hooked 1-wave 64-CTA Fused Draft Router={hooked_dr}L (g={dr_kwargs.get('name', '')})")
